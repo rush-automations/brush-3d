@@ -37,6 +37,20 @@ export {
   type SurfaceHit,
 } from './room-navigation';
 export {
+  FrameBudgetMonitor,
+  classifyGpuTier,
+  formatGpuLabel,
+  probeGpuCapabilities,
+  resolveRenderTierConfig,
+  stepDownTier,
+  type GpuCapabilities,
+  type LightingPreset,
+  type RenderQualitySetting,
+  type RenderStatus,
+  type RenderTier,
+  type RenderTierConfig,
+} from './gpu-profile';
+export {
   SelectController,
   planeAngle,
   rayPlaneY,

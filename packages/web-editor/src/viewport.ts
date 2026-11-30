@@ -3,6 +3,20 @@
 // an optional architectural floor grid, wireframe overlay, and room-plan drawing preview.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import {
+  FrameBudgetMonitor,
+  classifyGpuTier,
+  formatGpuLabel,
+  probeGpuCapabilities,
+  resolveRenderTierConfig,
+  stepDownTier,
+  type GpuCapabilities,
+  type LightingPreset,
+  type RenderQualitySetting,
+  type RenderStatus,
+  type RenderTier,
+} from './gpu-profile';
 import {
   DoubleTapDetector,
   applyFirstPersonLook,
@@ -182,14 +196,44 @@ export class Viewport {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(48, 1, 0.02, 400);
-  private readonly surface = new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.78, metalness: 0.04 });
+  private readonly surface = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    side: THREE.DoubleSide,
+    roughness: 0.72,
+    metalness: 0.05,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
   private readonly wireframeMaterial = new THREE.MeshBasicMaterial({ color: 0x0f172a, wireframe: true, transparent: true, opacity: 0.16, depthWrite: false });
+  private readonly cadEdgeMaterial = new THREE.LineBasicMaterial({ color: 0x0f172a, transparent: true, opacity: 0.28, depthWrite: false });
   private readonly dots = new THREE.PointsMaterial({ vertexColors: true, sizeAttenuation: true });
   private readonly geometry = new THREE.BufferGeometry();
   private object: THREE.Mesh | THREE.Points | null = null;
   private readonly splatCloud = new SplatCloud();
   private wireframeMesh: THREE.Mesh | null = null;
   private wireframeEnabled = false;
+  private cadEdgesEnabled = false;
+  private cadEdgeLines: THREE.LineSegments | null = null;
+  private readonly instanceCadEdges = new THREE.Group();
+  // On-device GPU lighting rig & adaptive render tiering.
+  private readonly gpuCaps: GpuCapabilities;
+  private readonly detectedTier: RenderTier;
+  private qualitySetting: RenderQualitySetting = 'auto';
+  private activeTier: RenderTier;
+  private autoDegraded = false;
+  private lightingPreset: LightingPreset = 'studio';
+  private renderStatusListener: ((status: RenderStatus) => void) | null = null;
+  private readonly frameMonitor = new FrameBudgetMonitor();
+  private lastRenderFrameAt = 0;
+  private readonly hemiLight: THREE.HemisphereLight;
+  private readonly keyLight: THREE.DirectionalLight;
+  private readonly fillLight: THREE.DirectionalLight;
+  private readonly rimLight: THREE.DirectionalLight;
+  private keyLightDir = new THREE.Vector3(0.55, 0.92, 0.45).normalize();
+  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
+  private readonly shadowCatcherMaterial = new THREE.ShadowMaterial({ opacity: 0.15, depthWrite: false });
+  private readonly shadowCatcher: THREE.Mesh;
   private readonly cursor: THREE.Mesh;
   private readonly resizer: ResizeObserver;
   private home: CameraView | null = null;
@@ -265,8 +309,11 @@ export class Viewport {
     // Keep the normal viewport on the fast path. Agent screenshots use an on-demand render target below rather than
     // keeping the browser's drawing buffer alive on every animation frame.
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: false });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.gpuCaps = probeGpuCapabilities(this.renderer.getContext());
+    this.detectedTier = classifyGpuTier(this.gpuCaps);
+    this.activeTier = this.detectedTier;
     const canvas = this.renderer.domElement;
     canvas.style.display = 'block';
     canvas.style.touchAction = 'none';
@@ -274,17 +321,31 @@ export class Viewport {
     canvas.style.height = '100%';
     host.appendChild(canvas);
 
-    // Three-point studio lighting so interior surfaces and sculpted forms read clearly.
-    this.scene.add(new THREE.HemisphereLight(0xfcfcff, 0x8b8e99, 1.35));
-    const key = new THREE.DirectionalLight(0xfffaf2, 1.45);
-    key.position.set(6, 11, 5);
-    this.scene.add(key);
-    const fill = new THREE.DirectionalLight(0xdbeafe, 0.55);
-    fill.position.set(-7, 5, -4);
-    this.scene.add(fill);
-    const rim = new THREE.DirectionalLight(0xffffff, 0.35);
-    rim.position.set(0, 4, -9);
-    this.scene.add(rim);
+    // Adaptive studio lighting rig (scales real-time shadows + GPU PMREM IBL to device capabilities).
+    this.hemiLight = new THREE.HemisphereLight(0xfcfcff, 0x8b8e99, 0.9);
+    this.scene.add(this.hemiLight);
+    this.keyLight = new THREE.DirectionalLight(0xfffaf2, 1.65);
+    this.keyLight.position.set(6, 11, 5);
+    this.scene.add(this.keyLight);
+    this.scene.add(this.keyLight.target);
+    this.fillLight = new THREE.DirectionalLight(0xdbeafe, 0.52);
+    this.fillLight.position.set(-7, 5, -4);
+    this.scene.add(this.fillLight);
+    this.rimLight = new THREE.DirectionalLight(0xffffff, 0.35);
+    this.rimLight.position.set(0, 4, -9);
+    this.scene.add(this.rimLight);
+
+    const catcherGeo = new THREE.PlaneGeometry(1, 1);
+    catcherGeo.rotateX(-Math.PI / 2);
+    this.shadowCatcher = new THREE.Mesh(catcherGeo, this.shadowCatcherMaterial);
+    this.shadowCatcher.receiveShadow = true;
+    this.shadowCatcher.visible = false;
+    this.shadowCatcher.renderOrder = 0;
+    this.scene.add(this.shadowCatcher);
+    this.instanceCadEdges.renderOrder = 2;
+    this.scene.add(this.instanceCadEdges);
+    this.applyRenderTier(this.activeTier);
+    this.applyLightingRig(this.lightingPreset);
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
@@ -370,6 +431,17 @@ export class Viewport {
     this.resizer.observe(host);
     this.resize();
     this.renderer.setAnimationLoop(() => {
+      const now = performance.now();
+      if (this.lastRenderFrameAt > 0 && this.qualitySetting === 'auto' && this.activeTier !== 'low') {
+        if (this.frameMonitor.record(now - this.lastRenderFrameAt)) {
+          this.activeTier = stepDownTier(this.activeTier);
+          this.autoDegraded = true;
+          this.applyRenderTier(this.activeTier);
+          this.applyLightingRig(this.lightingPreset);
+          this.emitRenderStatus();
+        }
+      }
+      this.lastRenderFrameAt = now;
       this.stepCameraAnimation();
       this.stepFirstPersonLook();
       this.stepFlyMarker();
@@ -776,6 +848,10 @@ export class Viewport {
       if (this.object) this.scene.remove(this.object);
       this.object = points ? new THREE.Points(g, this.dots) : new THREE.Mesh(g, this.surface);
       this.object.visible = this.modelVisible;
+      if (this.object instanceof THREE.Mesh) {
+        this.object.castShadow = true;
+        this.object.receiveShadow = true;
+      }
       this.scene.add(this.object);
     }
     if (!points && this.wireframeEnabled && !this.wireframeMesh) {
@@ -785,6 +861,8 @@ export class Viewport {
     } else if (this.wireframeMesh) {
       this.wireframeMesh.visible = this.modelVisible && this.wireframeEnabled && !points && this.hasGeometry;
     }
+    this.rebuildModelCadEdges();
+    this.updateShadowRig();
     if (!this.home) this.frame();
   }
 
@@ -794,6 +872,8 @@ export class Viewport {
     if (this.object) this.object.visible = visible;
     this.splatCloud.object.visible = visible;
     if (this.wireframeMesh) this.wireframeMesh.visible = visible && this.wireframeEnabled && this.hasGeometry;
+    if (this.cadEdgeLines) this.cadEdgeLines.visible = visible && this.cadEdgesEnabled && this.hasGeometry;
+    this.updateShadowRig();
   }
 
   /** Adds, replaces, or removes a LiDAR point cloud overlay layer in the same 3D space as the mesh. */
@@ -1092,6 +1172,246 @@ export class Viewport {
     }
   }
 
+  /** Returns the current on-device GPU capabilities, active render tier, lighting preset, and CAD edge state. */
+  getRenderStatus(): RenderStatus {
+    return {
+      setting: this.qualitySetting,
+      detectedTier: this.detectedTier,
+      activeTier: this.activeTier,
+      lightingPreset: this.lightingPreset,
+      cadEdges: this.cadEdgesEnabled,
+      gpuLabel: formatGpuLabel(this.gpuCaps.renderer),
+      webgpuAvailable: this.gpuCaps.webgpuAvailable,
+      autoDegraded: this.autoDegraded,
+    };
+  }
+
+  /** Subscribes to render status updates (e.g. if `'auto'` quality adapts on device under sustained load). */
+  onRenderStatusChange(listener: ((status: RenderStatus) => void) | null) {
+    this.renderStatusListener = listener;
+  }
+
+  /** Sets on-device GPU lighting/shadow quality (`'auto'`, `'high'`, `'medium'`, or `'low'`). */
+  setRenderQuality(setting: RenderQualitySetting): RenderStatus {
+    this.qualitySetting = setting;
+    this.autoDegraded = false;
+    this.frameMonitor.reset();
+    this.activeTier = setting === 'auto' ? this.detectedTier : setting;
+    this.applyRenderTier(this.activeTier);
+    this.applyLightingRig(this.lightingPreset);
+    return this.emitRenderStatus();
+  }
+
+  /** Switches the real-time on-device lighting environment (`'studio'`, `'daylight'`, `'warm-interior'`, `'clay-cad'`). */
+  setLightingPreset(preset: LightingPreset): RenderStatus {
+    this.lightingPreset = preset;
+    this.applyLightingRig(preset);
+    return this.emitRenderStatus();
+  }
+
+  /** Toggles crisp angle-thresholded CAD crease edges on the model and placed objects (skipped on >150k-face scans). */
+  setCadEdges(enabled: boolean): RenderStatus {
+    this.cadEdgesEnabled = enabled;
+    this.rebuildModelCadEdges();
+    this.rebuildInstanceCadEdges();
+    return this.emitRenderStatus();
+  }
+
+  private emitRenderStatus(): RenderStatus {
+    const status = this.getRenderStatus();
+    this.renderStatusListener?.(status);
+    return status;
+  }
+
+  private applyRenderTier(tier: RenderTier) {
+    const cfg = resolveRenderTierConfig(tier);
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    this.renderer.setPixelRatio(Math.min(dpr, cfg.maxPixelRatio));
+    this.renderer.toneMappingExposure = cfg.exposure;
+
+    const prevShadowType = this.renderer.shadowMap.type;
+    const nextShadowType = cfg.softShadows ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+    this.renderer.shadowMap.enabled = cfg.shadows;
+    this.renderer.shadowMap.type = nextShadowType;
+    this.keyLight.castShadow = cfg.shadows;
+    if (
+      this.keyLight.shadow.mapSize.width !== cfg.shadowMapSize ||
+      this.keyLight.shadow.mapSize.height !== cfg.shadowMapSize ||
+      prevShadowType !== nextShadowType
+    ) {
+      this.keyLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
+      this.keyLight.shadow.map?.dispose();
+      this.keyLight.shadow.map = null;
+    }
+
+    if (cfg.ibl) {
+      if (!this.envRenderTarget) {
+        const pmrem = new THREE.PMREMGenerator(this.renderer);
+        const envScene = new RoomEnvironment();
+        this.envRenderTarget = pmrem.fromScene(envScene, 0.04);
+        envScene.dispose();
+        pmrem.dispose();
+      }
+      this.scene.environment = this.envRenderTarget.texture;
+    } else {
+      this.scene.environment = null;
+    }
+    this.surface.envMapIntensity = cfg.envIntensity;
+    this.surface.needsUpdate = true;
+    this.shadowCatcher.visible = cfg.groundShadowCatcher && (this.hasGeometry || this.instances.children.length > 0);
+    this.updateShadowRig();
+  }
+
+  private applyLightingRig(preset: LightingPreset) {
+    const cfg = resolveRenderTierConfig(this.activeTier);
+    const noIblBoost = cfg.ibl ? 1 : 1.45;
+    if (preset === 'daylight') {
+      this.hemiLight.color.setHex(0xdbeafe);
+      this.hemiLight.groundColor.setHex(0x7c7468);
+      this.hemiLight.intensity = 0.92 * noIblBoost;
+      this.keyLight.color.setHex(0xfff5e0);
+      this.keyLight.intensity = 2.2;
+      this.keyLightDir.set(0.75, 1.15, 0.55).normalize();
+      this.fillLight.color.setHex(0xbfdbfe);
+      this.fillLight.intensity = 0.42;
+      this.rimLight.color.setHex(0xe0f2fe);
+      this.rimLight.intensity = 0.25;
+      this.surface.roughness = 0.76;
+      this.surface.metalness = 0.04;
+      this.shadowCatcherMaterial.opacity = 0.2;
+    } else if (preset === 'warm-interior') {
+      this.hemiLight.color.setHex(0xfff3e0);
+      this.hemiLight.groundColor.setHex(0x6f5e53);
+      this.hemiLight.intensity = 0.85 * noIblBoost;
+      this.keyLight.color.setHex(0xffddb5);
+      this.keyLight.intensity = 1.8;
+      this.keyLightDir.set(0.35, 1.0, 0.48).normalize();
+      this.fillLight.color.setHex(0xfde68a);
+      this.fillLight.intensity = 0.42;
+      this.rimLight.color.setHex(0xfed7aa);
+      this.rimLight.intensity = 0.3;
+      this.surface.roughness = 0.68;
+      this.surface.metalness = 0.06;
+      this.shadowCatcherMaterial.opacity = 0.16;
+    } else if (preset === 'clay-cad') {
+      this.hemiLight.color.setHex(0xffffff);
+      this.hemiLight.groundColor.setHex(0x707784);
+      this.hemiLight.intensity = 0.78 * noIblBoost;
+      this.keyLight.color.setHex(0xffffff);
+      this.keyLight.intensity = 1.9;
+      this.keyLightDir.set(0.5, 0.85, 0.62).normalize();
+      this.fillLight.color.setHex(0xcbd5e1);
+      this.fillLight.intensity = 0.56;
+      this.rimLight.color.setHex(0xf8fafc);
+      this.rimLight.intensity = 0.45;
+      this.surface.roughness = 0.56;
+      this.surface.metalness = 0.08;
+      this.shadowCatcherMaterial.opacity = 0.18;
+    } else {
+      // 'studio'
+      this.hemiLight.color.setHex(0xfcfcff);
+      this.hemiLight.groundColor.setHex(0x8b8e99);
+      this.hemiLight.intensity = 0.88 * noIblBoost;
+      this.keyLight.color.setHex(0xfffaf2);
+      this.keyLight.intensity = 1.68;
+      this.keyLightDir.set(0.55, 0.92, 0.45).normalize();
+      this.fillLight.color.setHex(0xdbeafe);
+      this.fillLight.intensity = 0.5;
+      this.rimLight.color.setHex(0xffffff);
+      this.rimLight.intensity = 0.35;
+      this.surface.roughness = 0.72;
+      this.surface.metalness = 0.05;
+      this.shadowCatcherMaterial.opacity = 0.15;
+    }
+    this.surface.needsUpdate = true;
+    this.updateShadowRig();
+  }
+
+  private updateShadowRig() {
+    const cfg = resolveRenderTierConfig(this.activeTier);
+    const box = new THREE.Box3();
+    if (this.object instanceof THREE.Mesh && this.object.visible && this.hasGeometry && this.geometry.boundingBox) {
+      box.union(this.geometry.boundingBox);
+    }
+    if (this.instances.children.length > 0) {
+      this.instances.updateMatrixWorld(true);
+      box.expandByObject(this.instances);
+    }
+    const sphere = new THREE.Sphere();
+    if (box.isEmpty()) {
+      sphere.set(new THREE.Vector3(0, this.gridOptions.y + 0.75, 0), 4.5);
+    } else {
+      box.getBoundingSphere(sphere);
+    }
+    const r = Math.max(sphere.radius, 0.6);
+    const dist = r * 2.8 + 4;
+    this.keyLight.target.position.copy(sphere.center);
+    this.keyLight.position.copy(sphere.center).addScaledVector(this.keyLightDir, dist);
+    this.keyLight.target.updateMatrixWorld();
+
+    const half = r * 1.45 + 0.5;
+    const cam = this.keyLight.shadow.camera;
+    cam.left = -half;
+    cam.right = half;
+    cam.top = half;
+    cam.bottom = -half;
+    cam.near = 0.25;
+    cam.far = r * 7.5 + 14;
+    cam.updateProjectionMatrix();
+    this.keyLight.shadow.bias = -0.00035;
+    this.keyLight.shadow.normalBias = Math.max(0.012, Math.min(0.08, r * 0.006));
+
+    const catcherY = box.isEmpty() ? this.gridOptions.y : Math.min(this.gridOptions.y, box.min.y);
+    this.shadowCatcher.position.set(sphere.center.x, catcherY - 0.003, sphere.center.z);
+    const span = Math.max(24, r * 6);
+    this.shadowCatcher.scale.set(span, 1, span);
+    this.shadowCatcher.visible = cfg.groundShadowCatcher && !box.isEmpty();
+  }
+
+  private rebuildModelCadEdges() {
+    if (this.cadEdgeLines) {
+      this.scene.remove(this.cadEdgeLines);
+      this.cadEdgeLines.geometry.dispose();
+      this.cadEdgeLines = null;
+    }
+    if (!this.cadEdgesEnabled || !this.hasGeometry || !(this.object instanceof THREE.Mesh)) return;
+    const triCount = (this.geometry.index ? this.geometry.index.count : this.geometry.attributes.position?.count ?? 0) / 3;
+    if (triCount <= 0 || triCount > 150_000) return;
+    const edgeGeo = new THREE.EdgesGeometry(this.geometry, 26);
+    this.cadEdgeLines = new THREE.LineSegments(edgeGeo, this.cadEdgeMaterial);
+    this.cadEdgeLines.visible = this.modelVisible;
+    this.cadEdgeLines.renderOrder = 2;
+    this.scene.add(this.cadEdgeLines);
+  }
+
+  private rebuildInstanceCadEdges() {
+    while (this.instanceCadEdges.children.length) {
+      const child = this.instanceCadEdges.children[0];
+      this.instanceCadEdges.remove(child);
+      if (child instanceof THREE.LineSegments) child.geometry.dispose();
+    }
+    if (!this.cadEdgesEnabled || this.instanceList.length === 0) return;
+    const edgeCache = new Map<string, THREE.EdgesGeometry | null>();
+    for (const item of this.instanceList) {
+      const geo = this.objects.get(item.object);
+      if (!geo) continue;
+      let edgeGeo = edgeCache.get(item.object);
+      if (edgeGeo === undefined) {
+        const triCount = (geo.index ? geo.index.count : geo.attributes.position?.count ?? 0) / 3;
+        edgeGeo = triCount > 0 && triCount <= 60_000 ? new THREE.EdgesGeometry(geo, 26) : null;
+        edgeCache.set(item.object, edgeGeo);
+      }
+      if (!edgeGeo) continue;
+      const lines = new THREE.LineSegments(edgeGeo.clone(), this.cadEdgeMaterial);
+      lines.matrixAutoUpdate = false;
+      lines.matrix.fromArray(item.matrix);
+      lines.renderOrder = 2;
+      this.instanceCadEdges.add(lines);
+    }
+    for (const cached of edgeCache.values()) cached?.dispose();
+    this.instanceCadEdges.updateMatrixWorld(true);
+  }
+
   /** Shows or updates the architectural floor grid at the active story elevation. */
   setGrid(options: GridOptions) {
     this.gridOptions = {
@@ -1102,6 +1422,7 @@ export class Viewport {
     };
     this.gridGroup.visible = this.gridOptions.visible;
     this.rebuildGrid();
+    this.updateShadowRig();
   }
 
   private rebuildGrid() {
@@ -1261,6 +1582,8 @@ export class Viewport {
     this.planFillMaterial.color.copy(primary);
     this.flyMarkerMaterial.color.copy(primary);
     this.wireframeMaterial.color.copy(fg);
+    this.cadEdgeMaterial.color.copy(fg);
+    this.cadEdgeMaterial.opacity = document.documentElement.classList.contains('dark') ? 0.34 : 0.28;
     this.rebuildGrid();
   }
 
@@ -1299,12 +1622,16 @@ export class Viewport {
       const g = this.objects.get(i.object);
       if (!g) continue;
       const mesh = new THREE.Mesh(g, this.surface);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
       mesh.matrixAutoUpdate = false;
       mesh.matrix.fromArray(i.matrix);
       mesh.name = i.id;
       this.instances.add(mesh);
     }
     this.instances.updateMatrixWorld(true);
+    this.rebuildInstanceCadEdges();
+    this.updateShadowRig();
     this.showSelection(this.selected);
   }
 
@@ -1471,6 +1798,20 @@ export class Viewport {
     this.controls.dispose();
     this.flyMarker.geometry.dispose();
     this.flyMarkerMaterial.dispose();
+    this.envRenderTarget?.dispose();
+    this.keyLight.shadow.map?.dispose();
+    this.shadowCatcher.geometry.dispose();
+    this.shadowCatcherMaterial.dispose();
+    if (this.cadEdgeLines) {
+      this.cadEdgeLines.geometry.dispose();
+      this.cadEdgeLines = null;
+    }
+    while (this.instanceCadEdges.children.length) {
+      const child = this.instanceCadEdges.children[0];
+      this.instanceCadEdges.remove(child);
+      if (child instanceof THREE.LineSegments) child.geometry.dispose();
+    }
+    this.cadEdgeMaterial.dispose();
     this.geometry.dispose();
     this.splatCloud.dispose();
     for (const entry of this.overlayClouds.values()) {
