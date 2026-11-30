@@ -1,7 +1,7 @@
 // Wires the engine, the shared @brush/web-editor viewport, and the panels together. Every change to the mesh goes
 // through an engine op, so everything on screen is also in the journal.
 import init, { Document, opsSchema, version, type Applied, type Brush, type Op } from 'brush-wasm';
-import { CameraFlightController, Viewport, syncDocumentToViewport, type Vec3 } from '@brush/web-editor';
+import { CameraFlightController, Viewport, syncDocumentToViewport, type NavigationMode, type Vec3 } from '@brush/web-editor';
 import { SAMPLE_SCENE } from './sample';
 import './style.css';
 
@@ -12,7 +12,12 @@ const v = version();
 $('version').textContent = `engine ${v.engine}, ops ${v.ops}`;
 
 const viewer = new Viewport($('view'));
-viewer.setLeftButtonFree(true);
+viewer.setLeftButtonFree(false);
+viewer.setSurfacePicker((clientX, clientY) => {
+  const { origin, dir } = viewer.ray(clientX, clientY);
+  const hit = doc.pick(new Float32Array(origin), new Float32Array(dir));
+  return hit ? { point: hit.point as Vec3, normal: hit.normal as Vec3, distance: hit.t } : null;
+});
 const flight = new CameraFlightController(viewer);
 flight.start();
 const person = { id: 'demo-user', kind: 'person' as const };
@@ -177,17 +182,31 @@ function eraseOp(center: Vec3): Op {
 
 // ---- brush mode ----
 
-type Mode = 'sculpt' | 'spray' | 'erase';
-let mode: Mode = 'sculpt';
+type Mode = 'inspect' | 'sculpt' | 'spray' | 'erase';
+let mode: Mode = 'inspect';
 for (const b of document.querySelectorAll<HTMLButtonElement>('#mode button')) {
   b.addEventListener('click', () => {
     mode = b.dataset.mode as Mode;
     for (const other of document.querySelectorAll('#mode button')) {
       other.setAttribute('aria-pressed', String(other === b));
     }
+    viewer.setLeftButtonFree(mode !== 'inspect');
+    if (mode === 'inspect') viewer.showCursor(null, 0);
+    $('inspectPanel').hidden = mode !== 'inspect';
     $('sculptPanel').hidden = mode !== 'sculpt';
     $('sprayPanel').hidden = mode !== 'spray';
     $('erasePanel').hidden = mode !== 'erase';
+  });
+}
+
+for (const b of document.querySelectorAll<HTMLButtonElement>('#navMode button')) {
+  b.addEventListener('click', () => {
+    const next = b.dataset.nav as NavigationMode;
+    viewer.setNavigationMode(next);
+    for (const other of document.querySelectorAll('#navMode button')) {
+      other.setAttribute('aria-pressed', String(other === b));
+    }
+    status(next === 'first-person' ? 'First-person room view: swipe to look around, double-tap to fly' : 'Pedestal orbit view');
   });
 }
 
@@ -215,7 +234,7 @@ function pick(e: PointerEvent) {
 const brushRadius = () => (mode === 'sculpt' ? num('radius') : mode === 'spray' ? num('sprayRadius') : num('eraseRadius'));
 
 canvas.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || mode === 'inspect') return;
   const p = pick(e);
   if (!p) return;
   canvas.setPointerCapture(e.pointerId);
@@ -231,6 +250,7 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 canvas.addEventListener('pointermove', (e) => {
+  if (mode === 'inspect') return;
   const p = pick(e);
   viewer.showCursor(p?.hit ?? null, brushRadius());
   if (!stroke || !p) return;
@@ -274,6 +294,24 @@ const MESH_OPS: [string, () => Op][] = [
   ['Simplify ½', () => ({ op: 'simplify', targetRatio: 0.5 })],
   ['Smooth', () => ({ op: 'smooth', iterations: 3 })],
   ['Bake shadows', () => ({ op: 'bakeShadows', strength: 0.5 })],
+  ['Rebuild solid', () => ({ op: 'rebuildSolid' })],
+  ['Convex hull', () => ({ op: 'convexHull' })],
+  [
+    'Bore hole (CSG)',
+    () => {
+      const b = doc.state().bounds;
+      const cx = b ? (b.min[0] + b.max[0]) / 2 : 0;
+      const cz = b ? (b.min[2] + b.max[2]) / 2 : 0;
+      const y0 = b ? b.min[1] - 0.1 : -0.1;
+      const h = b ? b.max[1] - b.min[1] + 0.2 : 1.2;
+      const r = b ? Math.max(0.05, Math.min(b.max[0] - b.min[0], b.max[2] - b.min[2]) * 0.22) : 0.25;
+      return {
+        op: 'boolean',
+        operation: 'subtract',
+        shape: { kind: 'cylinder', base: [cx, y0, cz], radiusBottom: r, radiusTop: r, height: h, segments: 32, color: [220, 75, 55] },
+      };
+    },
+  ],
 ];
 for (const [label, make] of MESH_OPS) {
   const b = Object.assign(document.createElement('button'), { textContent: label });

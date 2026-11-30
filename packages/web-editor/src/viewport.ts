@@ -3,6 +3,13 @@
 // an optional architectural floor grid, wireframe overlay, and room-plan drawing preview.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  DoubleTapDetector,
+  applyFirstPersonLook,
+  computeFlyDestination,
+  type NavigationMode,
+  type SurfaceHit,
+} from './room-navigation';
 
 export type Vec3 = [number, number, number];
 
@@ -229,6 +236,30 @@ export class Viewport {
   private savedFreeView: { view: CameraView; fov: number } | null = null;
   private onPhotoExit: (() => void) | null = null;
   private readonly defaultFov = 48;
+  // First-person room navigation & double-tap-to-fly in inspect mode.
+  private navigationMode: NavigationMode = 'first-person';
+  private leftButtonFree = false;
+  private doubleTapFlyEnabled = true;
+  private surfacePicker: ((clientX: number, clientY: number) => SurfaceHit | null) | null = null;
+  private readonly doubleTap = new DoubleTapDetector();
+  private readonly activePointers = new Map<number, { x: number; y: number; button: number; pointerType: string }>();
+  private fpDragKind: 'look' | 'pan' | null = null;
+  private fpLastX = 0;
+  private fpLastY = 0;
+  private fpPrevPinchDist = 0;
+  private fpPrevMidX = 0;
+  private fpPrevMidY = 0;
+  private fpPendingDx = 0;
+  private fpPendingDy = 0;
+  private readonly fpLookDistance = 1.5;
+  private readonly flyMarker: THREE.Mesh;
+  private readonly flyMarkerMaterial: THREE.MeshBasicMaterial;
+  private flyMarkerAnim: { startedAt: number; duration: number; baseRadius: number } | null = null;
+  private readonly boundNavPointerDown: (e: PointerEvent) => void;
+  private readonly boundNavPointerMove: (e: PointerEvent) => void;
+  private readonly boundNavPointerUp: (e: PointerEvent) => void;
+  private readonly boundNavPointerCancel: (e: PointerEvent) => void;
+  private readonly boundNavWheel: (e: WheelEvent) => void;
 
   constructor(private readonly host: HTMLElement) {
     // Keep the normal viewport on the fast path. Agent screenshots use an on-demand render target below rather than
@@ -260,18 +291,34 @@ export class Viewport {
     this.controls.dampingFactor = 0.08;
     this.controls.screenSpacePanning = true;
     this.controls.autoRotateSpeed = 0.9;
+    this.controls.enabled = this.navigationMode === 'pedestal';
     this.controls.addEventListener('start', () => {
       this.cameraAnim = null;
-      if (this.activePhoto) {
-        const cb = this.onPhotoExit;
-        this.activePhoto = null;
-        this.onPhotoExit = null;
-        this.camera.up.set(0, 1, 0);
-        this.camera.fov = this.defaultFov;
-        this.camera.updateProjectionMatrix();
-        cb?.();
-      }
+      this.cancelActivePhotoOnInteraction();
     });
+
+    this.flyMarkerMaterial = new THREE.MeshBasicMaterial({
+      color: 0x007a52,
+      side: THREE.DoubleSide,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.85,
+    });
+    this.flyMarker = new THREE.Mesh(new THREE.RingGeometry(0.68, 1, 40), this.flyMarkerMaterial);
+    this.flyMarker.renderOrder = 5;
+    this.flyMarker.visible = false;
+    this.scene.add(this.flyMarker);
+
+    this.boundNavPointerDown = (e) => this.onNavPointerDown(e);
+    this.boundNavPointerMove = (e) => this.onNavPointerMove(e);
+    this.boundNavPointerUp = (e) => this.onNavPointerUp(e);
+    this.boundNavPointerCancel = (e) => this.onNavPointerCancel(e);
+    this.boundNavWheel = (e) => this.onNavWheel(e);
+    canvas.addEventListener('pointerdown', this.boundNavPointerDown);
+    canvas.addEventListener('pointermove', this.boundNavPointerMove);
+    canvas.addEventListener('pointerup', this.boundNavPointerUp);
+    canvas.addEventListener('pointercancel', this.boundNavPointerCancel);
+    canvas.addEventListener('wheel', this.boundNavWheel, { passive: false });
 
     this.cursor = new THREE.Mesh(
       new THREE.RingGeometry(0.88, 1, 48),
@@ -324,7 +371,11 @@ export class Viewport {
     this.resize();
     this.renderer.setAnimationLoop(() => {
       this.stepCameraAnimation();
-      this.controls.update();
+      this.stepFirstPersonLook();
+      this.stepFlyMarker();
+      if (this.controls.enabled) {
+        this.controls.update();
+      }
       this.renderer.render(this.scene, this.camera);
     });
   }
@@ -363,10 +414,346 @@ export class Viewport {
     }
   }
 
-  /** Left drag orbits (viewing), or is left to a tool (editing, where the right button orbits). */
+  /** Left drag looks/orbits (inspect mode), or is left to a tool (editing, where right drag looks/orbits). */
   setLeftButtonFree(free: boolean) {
+    this.leftButtonFree = free;
+    this.doubleTap.reset();
+    if (free && this.fpDragKind === 'look' && this.activePointers.size === 1) {
+      const only = this.activePointers.values().next().value;
+      if (only && only.button === 0) this.fpDragKind = null;
+    }
     this.controls.mouseButtons = { LEFT: free ? null : THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: free ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN };
     this.controls.touches = { ONE: free ? null : THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN } as OrbitControls['touches'];
+  }
+
+  /**
+   * Switches between first-person room navigation (default: swipe looks around from the camera's eye)
+   * and classic pedestal orbit around a focal target point.
+   */
+  setNavigationMode(mode: NavigationMode) {
+    if (this.navigationMode === mode) return;
+    this.navigationMode = mode;
+    this.fpDragKind = null;
+    this.fpPendingDx = 0;
+    this.fpPendingDy = 0;
+    this.activePointers.clear();
+    if (mode === 'first-person') {
+      this.controls.enabled = false;
+      const fwd = new THREE.Vector3();
+      this.camera.getWorldDirection(fwd);
+      if (fwd.lengthSq() > 1e-6) {
+        this.controls.target.copy(this.camera.position).addScaledVector(fwd.normalize(), this.fpLookDistance);
+      }
+      this.camera.lookAt(this.controls.target);
+    } else {
+      this.controls.enabled = true;
+      this.controls.update();
+    }
+  }
+
+  getNavigationMode(): NavigationMode {
+    return this.navigationMode;
+  }
+
+  /** Enables or disables double-tap / double-click flight when in inspect mode (`leftButtonFree === false`). */
+  setDoubleTapFly(enabled: boolean) {
+    this.doubleTapFlyEnabled = enabled;
+    if (!enabled) this.doubleTap.reset();
+  }
+
+  /** Optional custom surface raycaster (e.g. `doc.raycast`) consulted before Three.js scene raycasting on double-tap. */
+  setSurfacePicker(picker: ((clientX: number, clientY: number) => SurfaceHit | null) | null) {
+    this.surfacePicker = picker;
+  }
+
+  /** Smoothly flies the camera to a target `{ position, target }` view. */
+  flyTo(view: CameraView, duration = 420) {
+    this.cancelActivePhotoOnInteraction();
+    this.fpPendingDx = 0;
+    this.fpPendingDy = 0;
+    this.cameraAnim = {
+      startPos: this.camera.position.clone(),
+      startTarget: this.controls.target.clone(),
+      endPos: new THREE.Vector3(...view.position),
+      endTarget: new THREE.Vector3(...view.target),
+      startedAt: performance.now(),
+      duration: Math.max(1, duration),
+    };
+  }
+
+  /** Raycasts visible scene geometry (mesh, instances, LiDAR point clouds, or floor plane) at a screen position. */
+  pickSurface(clientX: number, clientY: number): SurfaceHit | null {
+    if (this.surfacePicker) {
+      const custom = this.surfacePicker(clientX, clientY);
+      if (custom) return custom;
+    }
+    const r = this.canvas.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    const ndc = new THREE.Vector2(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
+    const caster = new THREE.Raycaster();
+    caster.setFromCamera(ndc, this.camera);
+    caster.params.Points.threshold = Math.max(0.04, Math.min(0.35, this.modelScale() * 0.03));
+
+    const targets: THREE.Object3D[] = [];
+    if (this.object && this.object.visible && this.hasGeometry) targets.push(this.object);
+    if (this.instances.children.length > 0) targets.push(...this.instances.children);
+    for (const entry of this.overlayClouds.values()) {
+      if (entry.points.visible) targets.push(entry.points);
+    }
+
+    if (targets.length > 0) {
+      this.scene.updateMatrixWorld(true);
+      const hits = caster.intersectObjects(targets, false);
+      const first = hits.find((h) => h.distance > 0.05);
+      if (first) {
+        let normal: Vec3 | undefined;
+        if (first.face) {
+          const n = first.face.normal.clone();
+          const normalMat = new THREE.Matrix3().getNormalMatrix(first.object.matrixWorld);
+          n.applyMatrix3(normalMat).normalize();
+          normal = n.toArray() as Vec3;
+        }
+        return {
+          point: first.point.toArray() as Vec3,
+          normal,
+          distance: first.distance,
+        };
+      }
+    }
+
+    // Fallback: intersect the horizontal floor plane in front of the camera (within 60 m).
+    const dy = caster.ray.direction.y;
+    if (Math.abs(dy) > 1e-4) {
+      const t = (this.gridOptions.y - caster.ray.origin.y) / dy;
+      if (t > 0.1 && t <= 60) {
+        const pt = caster.ray.origin.clone().addScaledVector(caster.ray.direction, t);
+        return { point: pt.toArray() as Vec3, normal: [0, 1, 0], distance: t };
+      }
+    }
+    return null;
+  }
+
+  /** Picks the 3D surface under `(clientX, clientY)` and smoothly flies the camera there. */
+  flyToScreenPoint(clientX: number, clientY: number, duration = 420): boolean {
+    const hit = this.pickSurface(clientX, clientY);
+    if (!hit) return false;
+    const fwd = new THREE.Vector3();
+    this.camera.getWorldDirection(fwd);
+    const dest = computeFlyDestination({
+      cameraPos: this.camera.position.toArray() as Vec3,
+      cameraForward: fwd.toArray() as Vec3,
+      hit,
+      navigationMode: this.navigationMode,
+      lookDistance: this.fpLookDistance,
+    });
+    this.showFlyMarker(hit);
+    this.flyTo(dest, duration);
+    return true;
+  }
+
+  private showFlyMarker(hit: SurfaceHit) {
+    const normal = hit.normal ? new THREE.Vector3(...hit.normal).normalize() : new THREE.Vector3(0, 1, 0);
+    const pos = new THREE.Vector3(...hit.point).addScaledVector(normal, 0.012);
+    this.flyMarker.position.copy(pos);
+    this.flyMarker.lookAt(pos.clone().add(normal));
+    const baseRadius = Math.max(0.08, Math.min(0.32, (hit.distance ?? 2) * 0.045));
+    this.flyMarker.scale.setScalar(baseRadius);
+    this.flyMarkerMaterial.opacity = 0.85;
+    this.flyMarker.visible = true;
+    this.flyMarkerAnim = { startedAt: performance.now(), duration: 460, baseRadius };
+  }
+
+  private stepFlyMarker() {
+    const anim = this.flyMarkerAnim;
+    if (!anim) return;
+    const raw = Math.min(1, (performance.now() - anim.startedAt) / anim.duration);
+    const eased = 1 - Math.pow(1 - raw, 3);
+    this.flyMarker.scale.setScalar(anim.baseRadius * (0.65 + eased * 0.95));
+    this.flyMarkerMaterial.opacity = 0.85 * (1 - raw);
+    if (raw >= 1) {
+      this.flyMarker.visible = false;
+      this.flyMarkerAnim = null;
+    }
+  }
+
+  private cancelActivePhotoOnInteraction() {
+    if (!this.activePhoto) return;
+    const cb = this.onPhotoExit;
+    this.activePhoto = null;
+    this.onPhotoExit = null;
+    this.camera.up.set(0, 1, 0);
+    this.camera.fov = this.defaultFov;
+    this.camera.updateProjectionMatrix();
+    cb?.();
+  }
+
+  private stepFirstPersonLook() {
+    if (this.navigationMode !== 'first-person') return;
+    if (Math.abs(this.fpPendingDx) < 0.05 && Math.abs(this.fpPendingDy) < 0.05) {
+      this.fpPendingDx = 0;
+      this.fpPendingDy = 0;
+      return;
+    }
+    const factor = 0.34;
+    const stepX = this.fpPendingDx * factor;
+    const stepY = this.fpPendingDy * factor;
+    this.fpPendingDx -= stepX;
+    this.fpPendingDy -= stepY;
+
+    const fwd = new THREE.Vector3();
+    this.camera.getWorldDirection(fwd);
+    const next = applyFirstPersonLook(fwd.toArray() as Vec3, stepX, stepY);
+    this.controls.target.set(
+      this.camera.position.x + next[0] * this.fpLookDistance,
+      this.camera.position.y + next[1] * this.fpLookDistance,
+      this.camera.position.z + next[2] * this.fpLookDistance,
+    );
+    this.camera.lookAt(this.controls.target);
+  }
+
+  private dollyForward(amount: number) {
+    const fwd = new THREE.Vector3();
+    this.camera.getWorldDirection(fwd);
+    if (fwd.lengthSq() < 1e-6) return;
+    fwd.normalize();
+    this.camera.position.addScaledVector(fwd, amount);
+    this.controls.target.copy(this.camera.position).addScaledVector(fwd, this.fpLookDistance);
+    this.camera.lookAt(this.controls.target);
+  }
+
+  private panScreenSpace(deltaX: number, deltaY: number) {
+    const scale = Math.max(0.002, Math.min(0.025, this.modelScale() * 0.0022));
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
+    const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
+    const delta = new THREE.Vector3()
+      .addScaledVector(right, -deltaX * scale)
+      .addScaledVector(up, deltaY * scale);
+    this.camera.position.add(delta);
+    this.controls.target.add(delta);
+    this.camera.lookAt(this.controls.target);
+  }
+
+  private onNavPointerDown(e: PointerEvent) {
+    this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button, pointerType: e.pointerType });
+    const isMulti = this.activePointers.size > 1;
+    if (!this.leftButtonFree && this.doubleTapFlyEnabled) {
+      this.doubleTap.onPointerDown(e.pointerId, e.clientX, e.clientY, performance.now(), e.button, isMulti);
+    }
+    if (this.navigationMode !== 'first-person') return;
+
+    if (this.activePointers.size === 2) {
+      this.fpDragKind = null;
+      this.fpPendingDx = 0;
+      this.fpPendingDy = 0;
+      this.cameraAnim = null;
+      this.cancelActivePhotoOnInteraction();
+      const [p1, p2] = Array.from(this.activePointers.values());
+      this.fpPrevPinchDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      this.fpPrevMidX = (p1.x + p2.x) * 0.5;
+      this.fpPrevMidY = (p1.y + p2.y) * 0.5;
+      return;
+    }
+
+    if (this.activePointers.size === 1) {
+      let kind: 'look' | 'pan' | null = null;
+      if (e.button === 0 && !this.leftButtonFree) {
+        kind = 'look';
+      } else if (e.button === 2) {
+        kind = this.leftButtonFree ? 'look' : 'pan';
+      } else if (e.button === 1) {
+        kind = 'pan';
+      }
+      this.fpDragKind = kind;
+      if (kind !== null) {
+        this.fpLastX = e.clientX;
+        this.fpLastY = e.clientY;
+        this.fpPendingDx = 0;
+        this.fpPendingDy = 0;
+        this.cameraAnim = null;
+        this.cancelActivePhotoOnInteraction();
+        if (!this.leftButtonFree || e.button !== 0) {
+          try { this.canvas.setPointerCapture(e.pointerId); } catch { /* synthetic or already captured */ }
+        }
+      }
+    }
+  }
+
+  private onNavPointerMove(e: PointerEvent) {
+    const entry = this.activePointers.get(e.pointerId);
+    if (entry) {
+      entry.x = e.clientX;
+      entry.y = e.clientY;
+    }
+    if (!this.leftButtonFree && this.doubleTapFlyEnabled) {
+      this.doubleTap.onPointerMove(e.pointerId, e.clientX, e.clientY);
+    }
+    if (this.navigationMode !== 'first-person') return;
+
+    if (this.activePointers.size === 2) {
+      const [p1, p2] = Array.from(this.activePointers.values());
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const midX = (p1.x + p2.x) * 0.5;
+      const midY = (p1.y + p2.y) * 0.5;
+      const dollyDelta = (dist - this.fpPrevPinchDist) * Math.max(0.005, Math.min(0.03, this.modelScale() * 0.004));
+      if (Math.abs(dollyDelta) > 1e-5) this.dollyForward(dollyDelta);
+      this.panScreenSpace(midX - this.fpPrevMidX, midY - this.fpPrevMidY);
+      this.fpPrevPinchDist = dist;
+      this.fpPrevMidX = midX;
+      this.fpPrevMidY = midY;
+      return;
+    }
+
+    if (this.activePointers.size === 1 && this.fpDragKind !== null && entry) {
+      const dx = e.clientX - this.fpLastX;
+      const dy = e.clientY - this.fpLastY;
+      this.fpLastX = e.clientX;
+      this.fpLastY = e.clientY;
+      if (this.fpDragKind === 'look') {
+        this.fpPendingDx += dx;
+        this.fpPendingDy += dy;
+      } else {
+        this.panScreenSpace(dx, dy);
+      }
+    }
+  }
+
+  private onNavPointerUp(e: PointerEvent) {
+    this.activePointers.delete(e.pointerId);
+    try {
+      if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
+    } catch { /* ignore */ }
+    if (this.activePointers.size === 0) {
+      this.fpDragKind = null;
+    } else if (this.activePointers.size === 1) {
+      const remaining = this.activePointers.values().next().value;
+      if (remaining) {
+        this.fpLastX = remaining.x;
+        this.fpLastY = remaining.y;
+      }
+      this.fpDragKind = null;
+    }
+    if (!this.leftButtonFree && this.doubleTapFlyEnabled) {
+      const tap = this.doubleTap.onPointerUp(e.pointerId, e.clientX, e.clientY, performance.now());
+      if (tap) {
+        this.flyToScreenPoint(tap.x, tap.y);
+      }
+    }
+  }
+
+  private onNavPointerCancel(e: PointerEvent) {
+    this.activePointers.delete(e.pointerId);
+    if (this.activePointers.size === 0) this.fpDragKind = null;
+    this.doubleTap.onPointerCancel(e.pointerId);
+  }
+
+  private onNavWheel(e: WheelEvent) {
+    if (this.navigationMode !== 'first-person') return;
+    e.preventDefault();
+    this.cameraAnim = null;
+    this.cancelActivePhotoOnInteraction();
+    const scale = Math.max(1.5, Math.min(12, this.modelScale()));
+    const step = -e.deltaY * 0.0018 * scale;
+    this.dollyForward(step);
   }
 
   /** Shows the model. The first call frames it; later calls (edits) keep the camera. */
@@ -530,7 +917,8 @@ export class Viewport {
     this.camera.up.copy(up);
     this.controls.target.copy(eye).addScaledVector(fwd, 1.5);
     this.applyPhotoFov(photo);
-    this.controls.update();
+    this.camera.lookAt(this.controls.target);
+    if (this.controls.enabled) this.controls.update();
   }
 
   /** Leaves photo camera view and restores the previous free-orbit camera. */
@@ -643,7 +1031,8 @@ export class Viewport {
       .add(new THREE.Vector3(0, up, 0));
     this.camera.position.add(delta);
     this.controls.target.add(delta);
-    this.controls.update();
+    this.camera.lookAt(this.controls.target);
+    if (this.controls.enabled) this.controls.update();
   }
 
   private stepCameraAnimation() {
@@ -653,6 +1042,7 @@ export class Viewport {
     const t = 1 - Math.pow(1 - raw, 3);
     this.camera.position.lerpVectors(anim.startPos, anim.endPos, t);
     this.controls.target.lerpVectors(anim.startTarget, anim.endTarget, t);
+    this.camera.lookAt(this.controls.target);
     if (raw >= 1) this.cameraAnim = null;
   }
 
@@ -666,9 +1056,12 @@ export class Viewport {
 
   setView(view: CameraView) {
     this.cameraAnim = null;
+    this.fpPendingDx = 0;
+    this.fpPendingDy = 0;
     this.camera.position.set(...view.position);
     this.controls.target.set(...view.target);
-    this.controls.update();
+    this.camera.lookAt(this.controls.target);
+    if (this.controls.enabled) this.controls.update();
   }
 
   /** Point size as a multiple of the default, for point clouds. */
@@ -866,6 +1259,7 @@ export class Viewport {
     this.planLineMaterial.color.copy(primary);
     this.planDotMaterial.color.copy(primary);
     this.planFillMaterial.color.copy(primary);
+    this.flyMarkerMaterial.color.copy(primary);
     this.wireframeMaterial.color.copy(fg);
     this.rebuildGrid();
   }
@@ -1067,9 +1461,16 @@ export class Viewport {
   }
 
   dispose() {
+    this.canvas.removeEventListener('pointerdown', this.boundNavPointerDown);
+    this.canvas.removeEventListener('pointermove', this.boundNavPointerMove);
+    this.canvas.removeEventListener('pointerup', this.boundNavPointerUp);
+    this.canvas.removeEventListener('pointercancel', this.boundNavPointerCancel);
+    this.canvas.removeEventListener('wheel', this.boundNavWheel);
     this.resizer.disconnect();
     this.renderer.setAnimationLoop(null);
     this.controls.dispose();
+    this.flyMarker.geometry.dispose();
+    this.flyMarkerMaterial.dispose();
     this.geometry.dispose();
     this.splatCloud.dispose();
     for (const entry of this.overlayClouds.values()) {

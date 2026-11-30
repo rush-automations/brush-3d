@@ -28,6 +28,15 @@ export {
   type CameraFlightTarget,
 } from './camera-flight';
 export {
+  DoubleTapDetector,
+  applyFirstPersonLook,
+  computeFlyDestination,
+  type DoubleTapOptions,
+  type FlyDestinationOptions,
+  type NavigationMode,
+  type SurfaceHit,
+} from './room-navigation';
+export {
   SelectController,
   planeAngle,
   rayPlaneY,

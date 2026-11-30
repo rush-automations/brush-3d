@@ -21,6 +21,7 @@ import {
   WorkspaceSession,
   rayPlaneY,
   syncDocumentToViewport,
+  type NavigationMode,
   type PieceKind,
   type Vec3,
   type WorkspaceMode,
@@ -35,6 +36,11 @@ $('version').textContent = `engine ${v.engine}, ops ${v.ops}`;
 
 const viewport = new Viewport($('view'));
 viewport.setLeftButtonFree(true);
+viewport.setSurfacePicker((clientX, clientY) => {
+  const { origin, dir } = viewport.ray(clientX, clientY);
+  const hit = session.getDocument().pick(new Float32Array(origin), new Float32Array(dir));
+  return hit ? { point: hit.point as Vec3, normal: hit.normal as Vec3, distance: hit.t } : null;
+});
 
 const flight = new CameraFlightController(viewport);
 flight.start();
@@ -276,7 +282,22 @@ for (const b of document.querySelectorAll<HTMLButtonElement>('#profiles button')
 
 for (const b of document.querySelectorAll<HTMLButtonElement>('#modes button')) {
   b.addEventListener('click', () => {
-    session.setMode(b.dataset.mode as WorkspaceMode);
+    const nextMode = b.dataset.mode as WorkspaceMode;
+    session.setMode(nextMode);
+    if (nextMode === 'orbit') {
+      status('Inspect mode: swipe/drag to look around · double-tap anywhere to fly there');
+    }
+  });
+}
+
+for (const b of document.querySelectorAll<HTMLButtonElement>('#navMode button')) {
+  b.addEventListener('click', () => {
+    const next = b.dataset.nav as NavigationMode;
+    viewport.setNavigationMode(next);
+    for (const other of document.querySelectorAll('#navMode button')) {
+      other.setAttribute('aria-pressed', String(other === b));
+    }
+    status(next === 'first-person' ? 'First-person room view: swipe to look around, double-tap to fly' : 'Pedestal orbit view');
   });
 }
 

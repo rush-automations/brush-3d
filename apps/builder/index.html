@@ -49,7 +49,11 @@
           <button data-mode="build" aria-pressed="true">Build</button>
           <button data-mode="select" aria-pressed="false">Select</button>
           <button data-mode="sculpt" aria-pressed="false">Sculpt</button>
-          <button data-mode="orbit" aria-pressed="false">Orbit</button>
+          <button data-mode="orbit" aria-pressed="false">Inspect</button>
+        </div>
+        <div class="tools" id="navMode">
+          <button data-nav="first-person" aria-pressed="true">First-person</button>
+          <button data-nav="pedestal" aria-pressed="false">Pedestal</button>
         </div>
       </section>
 
@@ -74,7 +78,7 @@
 
     <main>
       <div id="view" class="viewport-host"></div>
-      <div class="status" id="status">Left-click to place a block · R to rotate · Right-drag to orbit · WASD to fly</div>
+      <div class="status" id="status">Left-click to place · R to rotate · Right-drag to look around · Inspect mode: double-tap to fly · WASD to move</div>
     </main>
 
     <script type="module" src="/src/main.ts"></script>
