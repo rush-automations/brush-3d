@@ -18,6 +18,7 @@ brush-io = { path = "crates/brush-io", version = "0.1.0" }
 brush-render = { path = "crates/brush-render", version = "0.1.0" }
 brush-engine = { path = "crates/brush-engine", version = "0.1.0" }
 libm = "0.2"
+manifold-rust = { version = "0.19.6", default-features = false }
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

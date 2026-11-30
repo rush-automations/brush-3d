@@ -60,7 +60,8 @@ export type FeatureKind =
   | { kind: "box"; center: [number, number, number]; width: number; height: number; depth: number; yawDeg?: number; color?: [number, number, number] }
   | { kind: "cylinder"; center: [number, number, number]; radius: number; height: number; segments?: number; color?: [number, number, number] }
   | { kind: "extrusion"; polygon: [number, number][]; y0: number; height: number; color?: [number, number, number] }
-  | { kind: "linearPattern"; sourceFeature: string; count: number; step: [number, number, number] };
+  | { kind: "linearPattern"; sourceFeature: string; count: number; step: [number, number, number] }
+  | { kind: "boolean"; operation: BooleanKind; targetFeature: string; toolFeature: string; hideInputs?: boolean };
 export type FeatureStatus = { state: "valid" } | { state: "invalidated"; reason: string } | { state: "baked" };
 export interface FeatureRecord { id: string; name: string; kind: FeatureKind; dependsOn: string[]; objectKey: string; instanceIds: string[]; status: FeatureStatus; evaluatedHash: string }
 export interface FeatureSpec { id?: string; name: string; kind: FeatureKind }
@@ -85,6 +86,7 @@ export interface Capabilities {
     persistentConstraints: boolean;
     splats: boolean;
     linkedInstances: boolean;
+    csg: boolean;
   };
   featureKinds: string[];
   constraintKinds: string[];

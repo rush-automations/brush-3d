@@ -4,7 +4,7 @@ import { expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  Document, copyGroup, dragDelta, freeIds, groupPivot, initSync, isProjectContainer, measureDistance, opsSchema, pasteGroup,
+  capabilities, Document, copyGroup, dragDelta, freeIds, groupPivot, initSync, isProjectContainer, measureDistance, opsSchema, pasteGroup,
   rotateGroupAbout, scaleGroup, snapTurn, translateGroup, version, type Op,
 } from '../pkg/brush_wasm.js';
 
@@ -71,8 +71,10 @@ test('errors are thrown and leave the mesh alone', () => {
 });
 
 test('the schema and versions are exposed', () => {
-  expect(version().ops).toBe('0.5.0');
-  expect((opsSchema() as { oneOf: unknown[] }).oneOf).toHaveLength(30);
+  expect(version().ops).toBe('0.6.0');
+  expect((opsSchema() as { oneOf: unknown[] }).oneOf).toHaveLength(35);
+  expect(capabilities().features.csg).toBe(true);
+  expect(capabilities().featureKinds).toContain('boolean');
 });
 
 test('a read-only document views but never edits or journals', () => {
@@ -311,5 +313,97 @@ test('Phase E: workplanes, alignment, editable features, constraints, and .brush
   doc.free();
   reopened.free();
 });
+
+test('Manifold CSG: booleans, contour extrude, convex hull, rebuildSolid, and parametric boolean feature in WASM', () => {
+  // 1. Direct Op::Boolean subtract cylinder from box -> watertight volume matches analytical answer.
+  const doc = new Document();
+  doc.apply({ op: 'addBox', box: { center: [0, 0.5, 0], size: [2, 1, 2] }, color: [190, 190, 190] }, undefined);
+  const sub = doc.apply({
+    op: 'boolean',
+    operation: 'subtract',
+    shape: {
+      kind: 'cylinder',
+      base: [0, -0.1, 0],
+      radiusBottom: 0.5,
+      radiusTop: 0.5,
+      height: 1.2,
+      segments: 36,
+      color: [220, 70, 50],
+    },
+  }, undefined);
+  expect(sub.changed).toBe(true);
+  const m = doc.measure();
+  expect(m.closed).toBe(true);
+  expect(m.volume).toBeCloseTo(4.0 - Math.PI * 0.25, 1);
+
+  // Undo & redo restore exact hashes.
+  expect(doc.undo()).toBe(true);
+  expect(doc.measure().volume).toBeCloseTo(4.0, 3);
+  expect(doc.redo()).toBe(true);
+  expect(doc.state().hash).toBe(sub.hash);
+
+  // 2. BooleanObject subtracts a placed scene instance.
+  const cutter = new Document();
+  cutter.apply({ op: 'addBox', box: { center: [0, 0.5, 0], size: [0.5, 2, 0.5] } }, undefined);
+  doc.setObject('cut', cutter.export('ply'));
+  cutter.free();
+  doc.apply({ op: 'placeObject', id: 'c1', object: 'cut', position: [0.6, -0.2, 0.6] }, undefined);
+  doc.apply({ op: 'booleanObject', operation: 'subtract', id: 'c1', remove: true }, undefined);
+  expect(doc.scene().instances).toHaveLength(0);
+  expect(doc.measure().closed).toBe(true);
+  expect(doc.measure().volume).toBeLessThan(m.volume - 0.15);
+
+  // 3. AddExtrudeContours with hole + RebuildSolid + ConvexHull.
+  const plate = new Document();
+  plate.apply({
+    op: 'addExtrudeContours',
+    contours: [
+      [[-2, -2], [2, -2], [2, 2], [-2, 2]],
+      [[-1, -1], [-1, 1], [1, 1], [1, -1]],
+    ],
+    y0: 0,
+    height: 0.5,
+    color: [120, 180, 140],
+  }, undefined);
+  expect(plate.measure().closed).toBe(true);
+  expect(plate.measure().volume).toBeCloseTo(6.0, 3);
+
+  // Overlapping boxes fused by rebuildSolid.
+  const soup = new Document();
+  soup.applyAll([
+    { op: 'addBox', box: { center: [0, 0.5, 0], size: [1, 1, 1] } },
+    { op: 'addBox', box: { center: [0.5, 0.5, 0], size: [1, 1, 1] } },
+    { op: 'rebuildSolid' },
+  ], undefined);
+  expect(soup.measure().closed).toBe(true);
+  expect(soup.measure().volume).toBeCloseTo(1.5, 3);
+
+  // ConvexHull closes the hollow plate into the outer 4x4x0.5 block (volume 8.0).
+  plate.apply({ op: 'convexHull' }, undefined);
+  expect(plate.measure().closed).toBe(true);
+  expect(plate.measure().volume).toBeCloseTo(8.0, 3);
+
+  // 4. Parametric Boolean feature in precision graph updates when upstream parameter changes.
+  const cad = new Document();
+  cad.addFeature({ id: 'body', name: 'Body', kind: { kind: 'box', center: [0, 0, 0], width: 2, height: 0.5, depth: 2 } }, undefined);
+  cad.addFeature({ id: 'hole', name: 'Hole', kind: { kind: 'cylinder', center: [0, -0.1, 0], radius: 0.35, height: 0.7, segments: 32 } }, undefined);
+  const res = cad.addFeature({
+    id: 'part',
+    name: 'Drilled Part',
+    kind: { kind: 'boolean', operation: 'subtract', targetFeature: 'body', toolFeature: 'hole', hideInputs: true },
+  }, undefined);
+  expect(res.status.state).toBe('valid');
+  expect(cad.scene().instances).toHaveLength(1);
+  const vBefore = Document.open(cad.export('ply', true)).measure().volume;
+  cad.updateFeature('hole', { kind: 'cylinder', center: [0, -0.1, 0], radius: 0.6, height: 0.7, segments: 32 }, undefined);
+  const vAfter = Document.open(cad.export('ply', true)).measure().volume;
+  expect(vAfter).toBeLessThan(vBefore - 0.3);
+
+  doc.free();
+  plate.free();
+  soup.free();
+  cad.free();
+});
+
 
 

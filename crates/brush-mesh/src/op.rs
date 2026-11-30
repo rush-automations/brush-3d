@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped on any change to an op's meaning or fields. Additive changes (a new op, a new optional field) bump the
 /// minor version; anything else bumps the major.
-pub const OPS_VERSION: &str = "0.5.0";
+pub const OPS_VERSION: &str = "0.6.0";
 
 pub type Rgb = [u8; 3];
 
@@ -383,6 +383,44 @@ pub enum Op {
         #[serde(default = "one_f", skip_serializing_if = "is_one")]
         scale: f64,
     },
+    /// Watertight CSG boolean (`union`, `subtract`, or `intersect`) between the mesh and a solid primitive
+    /// (`box`, `cylinder`, `sphere`, or `extrude`), backed by Manifold. Count: faces after.
+    Boolean {
+        operation: crate::csg::BooleanKind,
+        shape: crate::csg::SolidPrimitive,
+    },
+    /// Watertight CSG boolean (`union`, `subtract`, or `intersect`) between the document's mesh and a placed
+    /// scene instance `id`. With `remove` (default true), the placed instance is removed afterwards. Acts on a
+    /// document's scene, not on a bare mesh. Count: faces after.
+    BooleanObject {
+        operation: crate::csg::BooleanKind,
+        id: String,
+        #[serde(default = "yes")]
+        remove: bool,
+    },
+    /// Extrude one or more 2D `[x, z]` contours (outer outlines and holes) straight up from `y0` by `height`,
+    /// with optional 2D polygon `offset` (meters; positive expands, negative insets), producing a guaranteed
+    /// watertight manifold mesh. Count: faces added.
+    AddExtrudeContours {
+        contours: Vec<Vec<[f64; 2]>>,
+        y0: f64,
+        height: f64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset: f64,
+        #[serde(default = "light_grey")]
+        color: Rgb,
+    },
+    /// Replace the mesh (or vertices inside `box`) with its watertight 3D convex hull. Works on open scans
+    /// and point clouds as well as solids. Count: faces in the hull.
+    ConvexHull {
+        #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
+        region: Option<BoxRegion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<Rgb>,
+    },
+    /// Rebuild a closed, possibly self-intersecting or inconsistently wound triangle soup into a single clean
+    /// watertight 2-manifold solid using exact rational arithmetic. Count: faces after.
+    RebuildSolid {},
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -596,6 +634,11 @@ impl Op {
             Op::SplatTint { .. } => "splatTint",
             Op::SplatBake { .. } => "splatBake",
             Op::Transform { .. } => "transform",
+            Op::Boolean { .. } => "boolean",
+            Op::BooleanObject { .. } => "booleanObject",
+            Op::AddExtrudeContours { .. } => "addExtrudeContours",
+            Op::ConvexHull { .. } => "convexHull",
+            Op::RebuildSolid {} => "rebuildSolid",
         }
     }
 
@@ -869,6 +912,17 @@ impl Op {
                 }
                 Ok(())
             }
+            Op::Boolean { shape, .. } => shape.validate(),
+            Op::BooleanObject { id, .. } => check_id(id),
+            Op::AddExtrudeContours {
+                contours,
+                y0,
+                height,
+                offset,
+                ..
+            } => crate::csg::validate_contours(contours, *y0, *height, *offset),
+            Op::ConvexHull { region, .. } => opt(region),
+            Op::RebuildSolid {} => Ok(()),
         }
     }
 
@@ -880,6 +934,7 @@ impl Op {
                 | Op::MoveObject { .. }
                 | Op::RemoveObject { .. }
                 | Op::BakeObject { .. }
+                | Op::BooleanObject { .. }
         )
     }
 
@@ -919,6 +974,7 @@ impl Op {
             | Op::AddSphere { .. }
             | Op::AddLathe { .. }
             | Op::AddExtrude { .. }
+            | Op::AddExtrudeContours { .. }
             | Op::CloneBox { .. }
             | Op::FillHoles { .. }
             | Op::BakeObject { .. } => TopologyKind::Appended,
@@ -926,7 +982,11 @@ impl Op {
             Op::CarveBox { .. }
             | Op::Decimate { .. }
             | Op::Simplify { .. }
-            | Op::Subdivide { .. } => TopologyKind::Invalidated,
+            | Op::Subdivide { .. }
+            | Op::Boolean { .. }
+            | Op::BooleanObject { .. }
+            | Op::ConvexHull { .. }
+            | Op::RebuildSolid {} => TopologyKind::Invalidated,
             _ => TopologyKind::Preserved,
         }
     }
@@ -1165,7 +1225,8 @@ impl Op {
             Op::PlaceObject { .. }
             | Op::MoveObject { .. }
             | Op::RemoveObject { .. }
-            | Op::BakeObject { .. } => {
+            | Op::BakeObject { .. }
+            | Op::BooleanObject { .. } => {
                 return Err(OpError::Invalid(format!(
                     "{} acts on a document's scene, not on a bare mesh",
                     self.name()
@@ -1295,6 +1356,16 @@ impl Op {
                     pivot,
                 )
             }
+            Op::Boolean { operation, shape } => mesh.boolean_solid(*operation, shape)?,
+            Op::AddExtrudeContours {
+                contours,
+                y0,
+                height,
+                offset,
+                color,
+            } => mesh.add_extrude_contours(contours, *y0, *height, *offset, *color)?,
+            Op::ConvexHull { region, color } => mesh.convex_hull(area(region.as_ref()), *color)?,
+            Op::RebuildSolid {} => mesh.rebuild_solid()?,
         };
         Ok(OpOutcome {
             count: count as u64,

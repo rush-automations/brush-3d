@@ -24,6 +24,7 @@ pub struct FeatureFlags {
     pub persistent_constraints: bool,
     pub splats: bool,
     pub linked_instances: bool,
+    pub csg: bool,
 }
 
 /// Machine-readable capability manifest describing what this engine build supports.
@@ -58,12 +59,14 @@ pub fn capabilities() -> Capabilities {
             persistent_constraints: true,
             splats: true,
             linked_instances: true,
+            csg: true,
         },
         feature_kinds: vec![
             "box".into(),
             "cylinder".into(),
             "extrusion".into(),
             "linearPattern".into(),
+            "boolean".into(),
         ],
         constraint_kinds: vec![
             "equalDimension".into(),

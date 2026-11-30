@@ -265,6 +265,13 @@ pub enum FeatureKind {
         count: u32,
         step: [f32; 3],
     },
+    Boolean {
+        operation: brush_mesh::BooleanKind,
+        target_feature: String,
+        tool_feature: String,
+        #[serde(default = "default_true")]
+        hide_inputs: bool,
+    },
 }
 
 fn default_color() -> [u8; 3] {
@@ -288,7 +295,7 @@ impl FeatureKind {
                 let cz = polygon.iter().map(|p| p[1]).sum::<f32>() / n;
                 Some([cx, *y0, cz])
             }
-            FeatureKind::LinearPattern { .. } => None,
+            FeatureKind::LinearPattern { .. } | FeatureKind::Boolean { .. } => None,
         }
     }
 
@@ -314,7 +321,7 @@ impl FeatureKind {
                 *y0 = next[1];
                 true
             }
-            FeatureKind::LinearPattern { .. } => false,
+            FeatureKind::LinearPattern { .. } | FeatureKind::Boolean { .. } => false,
         }
     }
 
@@ -396,6 +403,11 @@ impl FeatureKind {
     pub fn dependencies(&self) -> Vec<String> {
         match self {
             FeatureKind::LinearPattern { source_feature, .. } => vec![source_feature.clone()],
+            FeatureKind::Boolean {
+                target_feature,
+                tool_feature,
+                ..
+            } => vec![target_feature.clone(), tool_feature.clone()],
             _ => Vec::new(),
         }
     }
@@ -622,10 +634,137 @@ fn evaluate_primitive(kind: &FeatureKind) -> Result<(Mesh, [f64; 3], f64), OpErr
             )?;
             Ok((temp.mesh().clone(), [cx as f64, *y0 as f64, cz as f64], 0.0))
         }
-        FeatureKind::LinearPattern { .. } => Err(OpError::Invalid(
-            "linear pattern does not define standalone primitive geometry".into(),
+        FeatureKind::LinearPattern { .. } | FeatureKind::Boolean { .. } => Err(OpError::Invalid(
+            "composite feature does not define standalone primitive geometry".into(),
         )),
     }
+}
+
+fn hidden_feature_ids(features: &[FeatureRecord]) -> BTreeSet<String> {
+    let mut hidden = BTreeSet::new();
+    for feat in features {
+        if matches!(feat.status, FeatureStatus::Baked) {
+            continue;
+        }
+        if let FeatureKind::Boolean {
+            target_feature,
+            tool_feature,
+            hide_inputs: true,
+            ..
+        } = &feat.kind
+        {
+            hidden.insert(target_feature.clone());
+            hidden.insert(tool_feature.clone());
+        }
+    }
+    hidden
+}
+
+fn bake_at(local: &Mesh, position: [f64; 3], yaw_deg: f64) -> Mesh {
+    let mut out = Mesh::default();
+    let inst = Instance {
+        id: String::new(),
+        object: String::new(),
+        position,
+        yaw_deg,
+        pitch_deg: 0.0,
+        roll_deg: 0.0,
+        scale: 1.0,
+    };
+    crate::scene::bake(&mut out, local, &inst);
+    out
+}
+
+fn shift_to_local(world: &Mesh) -> (Mesh, [f64; 3]) {
+    let anchor = crate::scene::anchor(world);
+    let mut local = world.clone();
+    for p in local.positions.chunks_exact_mut(3) {
+        p[0] -= anchor[0];
+        p[1] -= anchor[1];
+        p[2] -= anchor[2];
+    }
+    for p in local.splats.positions.chunks_exact_mut(3) {
+        p[0] -= anchor[0];
+        p[1] -= anchor[1];
+        p[2] -= anchor[2];
+    }
+    (
+        local,
+        [anchor[0] as f64, anchor[1] as f64, anchor[2] as f64],
+    )
+}
+
+fn resolve_world_mesh(
+    doc: &Document,
+    features: &[FeatureRecord],
+    feat_id: &str,
+    world_cache: &mut BTreeMap<String, Mesh>,
+) -> Result<Mesh, OpError> {
+    if let Some(m) = world_cache.get(feat_id) {
+        return Ok(m.clone());
+    }
+    let feat = features
+        .iter()
+        .find(|f| f.id == feat_id)
+        .ok_or_else(|| OpError::Invalid(format!("missing feature '{feat_id}'")))?;
+    let world = match &feat.kind {
+        FeatureKind::LinearPattern {
+            source_feature,
+            count,
+            step,
+        } => {
+            let src = features
+                .iter()
+                .find(|f| &f.id == source_feature)
+                .ok_or_else(|| {
+                    OpError::Invalid(format!("missing source feature '{source_feature}'"))
+                })?;
+            let src_origin = src.kind.origin().ok_or_else(|| {
+                OpError::Invalid(format!("source feature '{source_feature}' has no origin"))
+            })?;
+            let src_yaw = src.kind.get_param("yawDeg").unwrap_or(0.0) as f64;
+            let local = match doc.objects.get(&src.object_key) {
+                Some(m) => m.clone(),
+                None => evaluate_primitive(&src.kind)?.0,
+            };
+            let mut combined = Mesh::default();
+            for k in 1..=*count {
+                let kf = k as f64;
+                let inst = Instance {
+                    id: String::new(),
+                    object: src.object_key.clone(),
+                    position: [
+                        src_origin[0] as f64 + (step[0] as f64) * kf,
+                        src_origin[1] as f64 + (step[1] as f64) * kf,
+                        src_origin[2] as f64 + (step[2] as f64) * kf,
+                    ],
+                    yaw_deg: src_yaw,
+                    pitch_deg: 0.0,
+                    roll_deg: 0.0,
+                    scale: 1.0,
+                };
+                crate::scene::bake(&mut combined, &local, &inst);
+            }
+            combined
+        }
+        FeatureKind::Boolean {
+            operation,
+            target_feature,
+            tool_feature,
+            ..
+        } => {
+            let target = resolve_world_mesh(doc, features, target_feature, world_cache)?;
+            let tool = resolve_world_mesh(doc, features, tool_feature, world_cache)?;
+            target.boolean_mesh(&tool, *operation)?
+        }
+        _ => {
+            let (fallback_local, position, yaw_deg) = evaluate_primitive(&feat.kind)?;
+            let local = doc.objects.get(&feat.object_key).unwrap_or(&fallback_local);
+            bake_at(local, position, yaw_deg)
+        }
+    };
+    world_cache.insert(feat_id.to_string(), world.clone());
+    Ok(world)
 }
 
 /// Computes topological evaluation order for a set of features (detecting cycles).
@@ -832,6 +971,7 @@ impl Document {
         let mut state = self.precision_state();
         let order =
             topo_order(&state.features).unwrap_or_else(|_| (0..state.features.len()).collect());
+        let hidden = hidden_feature_ids(&state.features);
         let mut invalid_ids = BTreeSet::new();
 
         for idx in order {
@@ -861,7 +1001,7 @@ impl Document {
                     _ => {}
                 }
             }
-            if reason.is_none() {
+            if reason.is_none() && !hidden.contains(&feat.id) {
                 for inst_id in &feat.instance_ids {
                     if self.scene.get(inst_id).is_none() {
                         reason = Some(format!(
@@ -1161,8 +1301,23 @@ impl Document {
     ) -> Result<(), OpError> {
         let mut state = self.precision_state();
         let order = topo_order(&state.features).map_err(OpError::Invalid)?;
+        let hidden = hidden_feature_ids(&state.features);
         let mut dirty: BTreeSet<String> = roots.iter().cloned().collect();
         let mut ops: Vec<Op> = Vec::new();
+        let mut removed_instances: BTreeSet<String> = BTreeSet::new();
+        let mut world_cache: BTreeMap<String, Mesh> = BTreeMap::new();
+
+        // Hide standalone instances for any upstream features consumed by a Boolean with hide_inputs.
+        for feat in &mut state.features {
+            if hidden.contains(&feat.id) && !feat.instance_ids.is_empty() {
+                for old_id in feat.instance_ids.drain(..) {
+                    if self.scene.get(&old_id).is_some() && removed_instances.insert(old_id.clone())
+                    {
+                        ops.push(Op::RemoveObject { id: old_id });
+                    }
+                }
+            }
+        }
 
         for idx in order {
             let feat_id = state.features[idx].id.clone();
@@ -1179,9 +1334,10 @@ impl Document {
             dirty.insert(feat_id.clone());
 
             let kind = state.features[idx].kind.clone();
+            let is_hidden = hidden.contains(&feat_id);
             let old_instances = state.features[idx].instance_ids.clone();
             for old_id in &old_instances {
-                if self.scene.get(old_id).is_some() {
+                if self.scene.get(old_id).is_some() && removed_instances.insert(old_id.clone()) {
                     ops.push(Op::RemoveObject { id: old_id.clone() });
                 }
             }
@@ -1204,46 +1360,109 @@ impl Document {
                         OpError::Invalid(format!("source feature '{source_feature}' has no origin"))
                     })?;
                     let src_yaw = src.kind.get_param("yawDeg").unwrap_or(0.0) as f64;
-                    let mut new_ids = Vec::with_capacity(count as usize);
+                    let mut new_ids =
+                        Vec::with_capacity(if is_hidden { 0 } else { count as usize });
+                    let mut combined = Mesh::default();
+                    let src_mesh = self.objects.get(&src.object_key).cloned();
                     for k in 1..=count {
-                        let inst_id = format!("{feat_id}:inst:{k}");
                         let kf = k as f64;
-                        ops.push(Op::PlaceObject {
-                            id: inst_id.clone(),
-                            object: src.object_key.clone(),
-                            position: [
-                                src_origin[0] as f64 + (step[0] as f64) * kf,
-                                src_origin[1] as f64 + (step[1] as f64) * kf,
-                                src_origin[2] as f64 + (step[2] as f64) * kf,
-                            ],
-                            yaw_deg: src_yaw,
-                            pitch_deg: 0.0,
-                            roll_deg: 0.0,
-                            scale: 1.0,
-                        });
-                        new_ids.push(inst_id);
+                        let pos = [
+                            src_origin[0] as f64 + (step[0] as f64) * kf,
+                            src_origin[1] as f64 + (step[1] as f64) * kf,
+                            src_origin[2] as f64 + (step[2] as f64) * kf,
+                        ];
+                        if let Some(ref m) = src_mesh {
+                            let inst = Instance {
+                                id: String::new(),
+                                object: src.object_key.clone(),
+                                position: pos,
+                                yaw_deg: src_yaw,
+                                pitch_deg: 0.0,
+                                roll_deg: 0.0,
+                                scale: 1.0,
+                            };
+                            crate::scene::bake(&mut combined, m, &inst);
+                        }
+                        if !is_hidden {
+                            let inst_id = format!("{feat_id}:inst:{k}");
+                            ops.push(Op::PlaceObject {
+                                id: inst_id.clone(),
+                                object: src.object_key.clone(),
+                                position: pos,
+                                yaw_deg: src_yaw,
+                                pitch_deg: 0.0,
+                                roll_deg: 0.0,
+                                scale: 1.0,
+                            });
+                            new_ids.push(inst_id);
+                        }
                     }
+                    world_cache.insert(feat_id.clone(), combined);
                     state.features[idx].object_key = src.object_key;
                     state.features[idx].evaluated_hash = src.evaluated_hash;
                     state.features[idx].instance_ids = new_ids;
                     state.features[idx].status = FeatureStatus::Valid;
                 }
+                FeatureKind::Boolean {
+                    operation,
+                    ref target_feature,
+                    ref tool_feature,
+                    ..
+                } => {
+                    let target_world = resolve_world_mesh(
+                        self,
+                        &state.features,
+                        target_feature,
+                        &mut world_cache,
+                    )?;
+                    let tool_world =
+                        resolve_world_mesh(self, &state.features, tool_feature, &mut world_cache)?;
+                    let world_out = target_world.boolean_mesh(&tool_world, operation)?;
+                    let (local_mesh, position) = shift_to_local(&world_out);
+                    let hash = local_mesh.content_hash();
+                    let obj_key = state.features[idx].object_key.clone();
+                    self.set_object(obj_key.clone(), local_mesh);
+                    world_cache.insert(feat_id.clone(), world_out);
+                    if is_hidden {
+                        state.features[idx].instance_ids = Vec::new();
+                    } else {
+                        let inst_id = format!("{feat_id}:inst:0");
+                        ops.push(Op::PlaceObject {
+                            id: inst_id.clone(),
+                            object: obj_key,
+                            position,
+                            yaw_deg: 0.0,
+                            pitch_deg: 0.0,
+                            roll_deg: 0.0,
+                            scale: 1.0,
+                        });
+                        state.features[idx].instance_ids = vec![inst_id];
+                    }
+                    state.features[idx].evaluated_hash = hash;
+                    state.features[idx].status = FeatureStatus::Valid;
+                }
                 _ => {
                     let (mesh, position, yaw_deg) = evaluate_primitive(&kind)?;
+                    let world = bake_at(&mesh, position, yaw_deg);
                     let hash = mesh.content_hash();
                     let obj_key = state.features[idx].object_key.clone();
                     self.set_object(obj_key.clone(), mesh);
-                    let inst_id = format!("{feat_id}:inst:0");
-                    ops.push(Op::PlaceObject {
-                        id: inst_id.clone(),
-                        object: obj_key,
-                        position,
-                        yaw_deg,
-                        pitch_deg: 0.0,
-                        roll_deg: 0.0,
-                        scale: 1.0,
-                    });
-                    state.features[idx].instance_ids = vec![inst_id];
+                    world_cache.insert(feat_id.clone(), world);
+                    if is_hidden {
+                        state.features[idx].instance_ids = Vec::new();
+                    } else {
+                        let inst_id = format!("{feat_id}:inst:0");
+                        ops.push(Op::PlaceObject {
+                            id: inst_id.clone(),
+                            object: obj_key,
+                            position,
+                            yaw_deg,
+                            pitch_deg: 0.0,
+                            roll_deg: 0.0,
+                            scale: 1.0,
+                        });
+                        state.features[idx].instance_ids = vec![inst_id];
+                    }
                     state.features[idx].evaluated_hash = hash;
                     state.features[idx].status = FeatureStatus::Valid;
                 }

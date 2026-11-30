@@ -1,5 +1,25 @@
 {
   "$defs": {
+    "BooleanKind": {
+      "description": "Which 3D solid boolean operation to apply.",
+      "oneOf": [
+        {
+          "const": "union",
+          "description": "Combine both solids into a single watertight volume.",
+          "type": "string"
+        },
+        {
+          "const": "subtract",
+          "description": "Remove the tool solid's volume from the target solid, capping the cut interior.",
+          "type": "string"
+        },
+        {
+          "const": "intersect",
+          "description": "Keep only the volume shared by both solids.",
+          "type": "string"
+        }
+      ]
+    },
     "BoxRegion": {
       "additionalProperties": false,
       "description": "An oriented box: `center` and full `size` in meters, turned by `yawDeg` degrees about +y.",
@@ -104,6 +124,223 @@
         }
       ]
     },
+    "SolidPrimitive": {
+      "description": "A watertight 3D primitive used as the tool operand of [`crate::Op::Boolean`].",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Oriented solid box filling `box`.",
+          "properties": {
+            "box": {
+              "$ref": "#/$defs/BoxRegion"
+            },
+            "color": {
+              "default": [
+                180,
+                180,
+                180
+              ],
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "kind": {
+              "const": "box",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "box"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Upright cylinder, cone, or tapered frustum standing on `base`.",
+          "properties": {
+            "base": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "color": {
+              "default": [
+                180,
+                180,
+                180
+              ],
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "height": {
+              "format": "double",
+              "type": "number"
+            },
+            "kind": {
+              "const": "cylinder",
+              "type": "string"
+            },
+            "radiusBottom": {
+              "format": "double",
+              "type": "number"
+            },
+            "radiusTop": {
+              "format": "double",
+              "type": "number"
+            },
+            "segments": {
+              "default": 24,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "base",
+            "radiusBottom",
+            "radiusTop",
+            "height"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ellipsoid centred at `center` with semi-axes `radii`.",
+          "properties": {
+            "center": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "color": {
+              "default": [
+                180,
+                180,
+                180
+              ],
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "kind": {
+              "const": "sphere",
+              "type": "string"
+            },
+            "radii": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "segments": {
+              "default": 24,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "center",
+            "radii"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Extrusion of one or more 2D `[x, z]` contours (outer boundaries and holes) straight up from\n`y0` by `height`, with optional 2D polygon `offset` (meters; positive expands, negative insets).",
+          "properties": {
+            "color": {
+              "default": [
+                180,
+                180,
+                180
+              ],
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "contours": {
+              "items": {
+                "items": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "height": {
+              "format": "double",
+              "type": "number"
+            },
+            "kind": {
+              "const": "extrude",
+              "type": "string"
+            },
+            "offset": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "y0": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "contours",
+            "y0",
+            "height"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "TintMode": {
       "oneOf": [
         {
@@ -119,7 +356,7 @@
       ]
     }
   },
-  "$id": "https://brush-engine.dev/schema/ops/0.5.0.json",
+  "$id": "https://brush-engine.dev/schema/ops/0.6.0.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "One edit.",
   "oneOf": [
@@ -1425,8 +1662,168 @@
         "op"
       ],
       "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Watertight CSG boolean (`union`, `subtract`, or `intersect`) between the mesh and a solid primitive\n(`box`, `cylinder`, `sphere`, or `extrude`), backed by Manifold. Count: faces after.",
+      "properties": {
+        "op": {
+          "const": "boolean",
+          "type": "string"
+        },
+        "operation": {
+          "$ref": "#/$defs/BooleanKind"
+        },
+        "shape": {
+          "$ref": "#/$defs/SolidPrimitive"
+        }
+      },
+      "required": [
+        "op",
+        "operation",
+        "shape"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Watertight CSG boolean (`union`, `subtract`, or `intersect`) between the document's mesh and a placed\nscene instance `id`. With `remove` (default true), the placed instance is removed afterwards. Acts on a\ndocument's scene, not on a bare mesh. Count: faces after.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "op": {
+          "const": "booleanObject",
+          "type": "string"
+        },
+        "operation": {
+          "$ref": "#/$defs/BooleanKind"
+        },
+        "remove": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "op",
+        "operation",
+        "id"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Extrude one or more 2D `[x, z]` contours (outer outlines and holes) straight up from `y0` by `height`,\nwith optional 2D polygon `offset` (meters; positive expands, negative insets), producing a guaranteed\nwatertight manifold mesh. Count: faces added.",
+      "properties": {
+        "color": {
+          "default": [
+            180,
+            180,
+            180
+          ],
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "contours": {
+          "items": {
+            "items": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "height": {
+          "format": "double",
+          "type": "number"
+        },
+        "offset": {
+          "format": "double",
+          "type": "number"
+        },
+        "op": {
+          "const": "addExtrudeContours",
+          "type": "string"
+        },
+        "y0": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "op",
+        "contours",
+        "y0",
+        "height"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Replace the mesh (or vertices inside `box`) with its watertight 3D convex hull. Works on open scans\nand point clouds as well as solids. Count: faces in the hull.",
+      "properties": {
+        "box": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BoxRegion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "color": {
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "op": {
+          "const": "convexHull",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Rebuild a closed, possibly self-intersecting or inconsistently wound triangle soup into a single clean\nwatertight 2-manifold solid using exact rational arithmetic. Count: faces after.",
+      "properties": {
+        "op": {
+          "const": "rebuildSolid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "type": "object"
     }
   ],
   "title": "Brush engine operation",
-  "x-ops-version": "0.5.0"
+  "x-ops-version": "0.6.0"
 }

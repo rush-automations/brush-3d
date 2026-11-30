@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 libm.workspace = true
+manifold-rust.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 schemars.workspace = true

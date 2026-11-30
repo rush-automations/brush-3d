@@ -1,0 +1,125 @@
+{
+  "expect": {
+    "faces": 164,
+    "hash": "1cd63ebf1113cc82",
+    "vertices": 82
+  },
+  "fixture": "shapes.ply",
+  "ops": [
+    {
+      "box": {
+        "center": [
+          0,
+          0.5,
+          0
+        ],
+        "size": [
+          2,
+          1,
+          2
+        ],
+        "yawDeg": 0
+      },
+      "color": [
+        180,
+        185,
+        195
+      ],
+      "op": "addBox"
+    },
+    {
+      "op": "boolean",
+      "operation": "subtract",
+      "shape": {
+        "base": [
+          0,
+          -0.1,
+          0
+        ],
+        "color": [
+          220,
+          75,
+          55
+        ],
+        "height": 1.2,
+        "kind": "cylinder",
+        "radiusBottom": 0.45,
+        "radiusTop": 0.45,
+        "segments": 24
+      }
+    },
+    {
+      "op": "boolean",
+      "operation": "union",
+      "shape": {
+        "box": {
+          "center": [
+            1.1,
+            0.25,
+            0
+          ],
+          "size": [
+            0.8,
+            0.5,
+            1.0
+          ],
+          "yawDeg": 0
+        },
+        "color": [
+          90,
+          160,
+          210
+        ],
+        "kind": "box"
+      }
+    },
+    {
+      "color": [
+        120,
+        180,
+        140
+      ],
+      "contours": [
+        [
+          [
+            2.5,
+            -1.0
+          ],
+          [
+            4.5,
+            -1.0
+          ],
+          [
+            4.5,
+            1.0
+          ],
+          [
+            2.5,
+            1.0
+          ]
+        ],
+        [
+          [
+            3.0,
+            -0.5
+          ],
+          [
+            3.0,
+            0.5
+          ],
+          [
+            4.0,
+            0.5
+          ],
+          [
+            4.0,
+            -0.5
+          ]
+        ]
+      ],
+      "height": 0.4,
+      "op": "addExtrudeContours",
+      "y0": 0
+    }
+  ]
+}

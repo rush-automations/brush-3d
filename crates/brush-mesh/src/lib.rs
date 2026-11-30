@@ -18,6 +18,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod bvh;
+pub mod csg;
 pub mod detail;
 pub mod islands;
 pub mod kernel;
@@ -31,6 +32,7 @@ pub mod splat;
 pub mod topo;
 
 pub use bvh::{Bvh, Hit};
+pub use csg::{BooleanKind, SolidPrimitive};
 pub use islands::{Island, TangledCluster, TopologyKind, TopologyRemap};
 pub use mesh::{Attribute, Mesh, MeshError, ScalarKind};
 pub use op::{Measure, Op, OpError, OpOutcome, OPS_VERSION};

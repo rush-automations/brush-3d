@@ -11,7 +11,8 @@ export type CapabilityFlag =
   | 'editableFeatures'
   | 'persistentConstraints'
   | 'splats'
-  | 'linkedInstances';
+  | 'linkedInstances'
+  | 'csg';
 
 /** Structural subset of `brush-wasm`'s `capabilities()` manifest. */
 export interface EngineCapabilities {

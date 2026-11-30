@@ -406,8 +406,108 @@ export type BrushEngineOperation =
        */
       translate?: [number, number, number];
       yawDeg?: number;
+    }
+  | {
+      op: "boolean";
+      operation: BooleanKind;
+      shape: SolidPrimitive;
+    }
+  | {
+      id: string;
+      op: "booleanObject";
+      operation: BooleanKind;
+      remove?: boolean;
+    }
+  | {
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      color?: [number, number, number];
+      contours: [number, number][][];
+      height: number;
+      offset?: number;
+      op: "addExtrudeContours";
+      y0: number;
+    }
+  | {
+      box?: BoxRegion | null;
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      color?: [number, number, number] | null;
+      op: "convexHull";
+    }
+  | {
+      op: "rebuildSolid";
     };
 export type Brush = "draw" | "inflate" | "smooth" | "flatten" | "pinch" | "paint";
+/**
+ * Which 3D solid boolean operation to apply.
+ */
+export type BooleanKind = "union" | "subtract" | "intersect";
+/**
+ * A watertight 3D primitive used as the tool operand of [`crate::Op::Boolean`].
+ */
+export type SolidPrimitive =
+  | {
+      box: BoxRegion;
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      color?: [number, number, number];
+      kind: "box";
+    }
+  | {
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      base: [number, number, number];
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      color?: [number, number, number];
+      height: number;
+      kind: "cylinder";
+      radiusBottom: number;
+      radiusTop: number;
+      segments?: number;
+    }
+  | {
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      center: [number, number, number];
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      color?: [number, number, number];
+      kind: "sphere";
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      radii: [number, number, number];
+      segments?: number;
+    }
+  | {
+      /**
+       * @minItems 3
+       * @maxItems 3
+       */
+      color?: [number, number, number];
+      contours: [number, number][][];
+      height: number;
+      kind: "extrude";
+      offset?: number;
+      y0: number;
+    };
 
 /**
  * An oriented box: `center` and full `size` in meters, turned by `yawDeg` degrees about +y.

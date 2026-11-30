@@ -21,7 +21,7 @@ initSync({
 describe('Phase F: open extension points and capability discovery', () => {
   test('capabilities() reports versioned engine, ops, formats, and precision features', () => {
     const caps = capabilities();
-    expect(caps.opsVersion).toBe('0.5.0');
+    expect(caps.opsVersion).toBe('0.6.0');
     expect(caps.projectFormatVersion).toBe(1);
     expect(caps.formats.read).toContain('brush');
     expect(caps.formats.write).toContain('glb');
@@ -29,7 +29,9 @@ describe('Phase F: open extension points and capability discovery', () => {
     expect(caps.features.previews).toBe(true);
     expect(caps.features.editableFeatures).toBe(true);
     expect(caps.features.persistentConstraints).toBe(true);
+    expect(caps.features.csg).toBe(true);
     expect(caps.featureKinds).toContain('linearPattern');
+    expect(caps.featureKinds).toContain('boolean');
     expect(caps.constraintKinds).toContain('equalDimension');
   });
 

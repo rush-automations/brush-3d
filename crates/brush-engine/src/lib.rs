@@ -19,8 +19,8 @@
 pub use brush_io as io;
 pub use brush_mesh as mesh;
 pub use brush_mesh::{
-    BoxRegion, Island, Mesh, Op, OpError, OpOutcome, TangledCluster, TopologyKind, TopologyRemap,
-    OPS_VERSION,
+    BooleanKind, BoxRegion, Island, Mesh, Op, OpError, OpOutcome, SolidPrimitive, TangledCluster,
+    TopologyKind, TopologyRemap, OPS_VERSION,
 };
 pub use brush_render as render;
 
@@ -577,6 +577,27 @@ impl Document {
                 let added = (self.mesh.face_count() - f0) as u64;
                 Ok((outcome(added, &self.mesh), true))
             }
+            Op::BooleanObject {
+                operation,
+                id,
+                remove,
+            } => {
+                let i = find(&self.scene, id)?;
+                let inst = self.scene.instances[i].clone();
+                let obj = self
+                    .objects
+                    .get(&inst.object)
+                    .ok_or_else(|| OpError::MissingObject(inst.object.clone()))?;
+                let mut tool = Mesh::default();
+                scene::bake(&mut tool, obj, &inst);
+                let next = self.mesh.boolean_mesh(&tool, *operation)?;
+                self.mesh = next;
+                if *remove {
+                    self.scene.instances.remove(i);
+                }
+                let faces = self.mesh.face_count() as u64;
+                Ok((outcome(faces, &self.mesh), true))
+            }
             _ => unreachable!("not a scene op"),
         }
     }
@@ -712,8 +733,9 @@ impl Document {
         }
         if op.is_scene_op() {
             let scene_before = self.scene.clone();
-            // Only baking touches the mesh, so only baking pays for a copy of it.
-            let mesh_before = matches!(op, Op::BakeObject { .. }).then(|| self.mesh.clone());
+            // Only baking and booleanObject touch the mesh, so only they pay for a copy of it.
+            let mesh_before = matches!(op, Op::BakeObject { .. } | Op::BooleanObject { .. })
+                .then(|| self.mesh.clone());
             let (outcome, mesh_changed) = self.apply_scene(&op)?;
             let changed = self.scene != scene_before || mesh_changed;
             let hash = self.hash();
