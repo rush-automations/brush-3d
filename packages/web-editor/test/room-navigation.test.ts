@@ -1,8 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import {
   DoubleTapDetector,
+  TwoFingerGestureTracker,
   applyFirstPersonLook,
+  applyThirdPersonOrbit,
   computeFlyDestination,
+  resolveThirdPersonPivot,
+  shortestAngleDelta,
 } from '../src/room-navigation';
 
 describe('Room navigation: applyFirstPersonLook', () => {
@@ -155,5 +159,147 @@ describe('Room navigation: DoubleTapDetector', () => {
     dt.reset();
     dt.onPointerDown(10, 100, 100, 4000, 2, false);
     expect(dt.onPointerUp(10, 100, 100, 4040)).toBeNull();
+  });
+});
+
+describe('Hybrid 1st/3rd-person navigation: shortestAngleDelta & pivot resolution', () => {
+  test('shortestAngleDelta wraps cleanly across the +/-pi branch cut', () => {
+    expect(shortestAngleDelta(Math.PI - 0.1, -Math.PI + 0.1)).toBeCloseTo(0.2, 6);
+    expect(shortestAngleDelta(-Math.PI + 0.1, Math.PI - 0.1)).toBeCloseTo(-0.2, 6);
+    expect(shortestAngleDelta(0.5, 0.75)).toBeCloseTo(0.25, 6);
+  });
+
+  test('resolveThirdPersonPivot picks selection > outside model center > interior surface hit > fallback', () => {
+    // 1. Selected object in front of camera wins.
+    const selPivot = resolveThirdPersonPivot({
+      cameraPos: [0, 1.6, 5],
+      cameraForward: [0, 0, -1],
+      selectionCenter: [1, 1, 0],
+      sceneCenter: [0, 0, 0],
+      sceneRadius: 2,
+      surfaceHit: { point: [0, 1, 2], distance: 3 },
+    });
+    expect(selPivot).toEqual([1, 1, 0]);
+
+    // 2. Outside the model looking at it -> spins around model center (clean turntable).
+    const outsidePivot = resolveThirdPersonPivot({
+      cameraPos: [0, 2, 6],
+      cameraForward: [0, -0.3, -0.95],
+      sceneCenter: [0, 0.5, 0],
+      sceneRadius: 1.5,
+      surfaceHit: { point: [0, 0.5, 1.4], distance: 4.8 },
+    });
+    expect(outsidePivot).toEqual([0, 0.5, 0]);
+
+    // 3. Standing inside a room (distToScene <= 1.25 * radius) -> orbits the surface under fingers.
+    const insidePivot = resolveThirdPersonPivot({
+      cameraPos: [0, 1.6, 1],
+      cameraForward: [0, -0.1, -0.99],
+      sceneCenter: [0, 1.5, 0],
+      sceneRadius: 6,
+      surfaceHit: { point: [0.5, 1.0, -2.0], distance: 3.1 },
+    });
+    expect(insidePivot).toEqual([0.5, 1.0, -2.0]);
+
+    // 4. Empty space -> falls back along camera forward.
+    const fallbackPivot = resolveThirdPersonPivot({
+      cameraPos: [0, 1.6, 0],
+      cameraForward: [0, 0, -1],
+      fallbackDistance: 3.5,
+    });
+    expect(fallbackPivot[0]).toBeCloseTo(0, 6);
+    expect(fallbackPivot[1]).toBeCloseTo(1.6, 6);
+    expect(fallbackPivot[2]).toBeCloseTo(-3.5, 6);
+  });
+});
+
+describe('Hybrid 1st/3rd-person navigation: applyThirdPersonOrbit', () => {
+  test('zero delta preserves off-center first-person gaze with zero snap', () => {
+    const startPos: [number, number, number] = [0, 2, 5];
+    const offCenterFwd: [number, number, number] = [0.35, -0.2, -0.915];
+    const res = applyThirdPersonOrbit({
+      cameraPos: startPos,
+      cameraForward: offCenterFwd,
+      pivot: [0, 0, 0],
+      yawDeltaRad: 0,
+      pitchDeltaRad: 0,
+    });
+    expect(res.position[0]).toBeCloseTo(startPos[0], 6);
+    expect(res.position[1]).toBeCloseTo(startPos[1], 6);
+    expect(res.position[2]).toBeCloseTo(startPos[2], 6);
+    const normStart = Math.hypot(...offCenterFwd);
+    expect(res.forward[0]).toBeCloseTo(offCenterFwd[0] / normStart, 6);
+    expect(res.forward[1]).toBeCloseTo(offCenterFwd[1] / normStart, 6);
+    expect(res.forward[2]).toBeCloseTo(offCenterFwd[2] / normStart, 6);
+  });
+
+  test('clockwise two-finger twist (+yawDeltaRad) orbits camera right around pivot while keeping distance and height', () => {
+    const res = applyThirdPersonOrbit({
+      cameraPos: [0, 3, 5],
+      cameraForward: [0, -3 / Math.hypot(3, 5), -5 / Math.hypot(3, 5)],
+      pivot: [0, 0, 0],
+      yawDeltaRad: Math.PI / 2,
+    });
+    // 90 deg clockwise twist moves camera from +Z (0, 3, 5) to +X (5, 3, 0), looking along -X.
+    expect(res.position[0]).toBeCloseTo(5, 5);
+    expect(res.position[1]).toBeCloseTo(3, 5);
+    expect(res.position[2]).toBeCloseTo(0, 5);
+    expect(res.forward[0]).toBeLessThan(-0.8);
+    expect(Math.abs(res.forward[2])).toBeLessThan(1e-5);
+  });
+
+  test('pitch orbit elevates camera over the model and clamps cleanly before the vertical pole', () => {
+    const start = {
+      cameraPos: [0, 0, 5] as [number, number, number],
+      cameraForward: [0, 0, -1] as [number, number, number],
+      pivot: [0, 0, 0] as [number, number, number],
+    };
+    const elevated = applyThirdPersonOrbit({ ...start, yawDeltaRad: 0, pitchDeltaRad: 0.4 });
+    expect(elevated.position[1]).toBeGreaterThan(1.5);
+    expect(elevated.forward[1]).toBeLessThan(-0.3);
+    expect(Math.hypot(...elevated.position)).toBeCloseTo(5, 5);
+
+    // Extreme pitch clamps at 85 deg without flipping across zenith.
+    const clamped = applyThirdPersonOrbit({ ...start, yawDeltaRad: 0, pitchDeltaRad: 10 });
+    expect(clamped.position[1]).toBeLessThan(5);
+    expect(clamped.position[2]).toBeGreaterThan(0);
+    expect(clamped.forward[1]).toBeGreaterThan(-1);
+  });
+});
+
+describe('Hybrid 1st/3rd-person navigation: TwoFingerGestureTracker', () => {
+  test('ignores minor twist jitter during pure pinch zoom and pan', () => {
+    const tracker = new TwoFingerGestureTracker();
+    tracker.start({ x: 100, y: 200 }, { x: 300, y: 200 });
+
+    // Pure spread (pinch zoom in) + pan right with tiny 1.5 deg accidental wobble.
+    const d = tracker.update({ x: 80, y: 198 }, { x: 360, y: 203 });
+    expect(d.twistRad).toBe(0);
+    expect(d.pinchDeltaPx).toBeGreaterThan(70);
+    expect(d.pinchScale).toBeGreaterThan(1.3);
+    expect(d.panDx).toBeCloseTo(20, 5);
+  });
+
+  test('engages smoothly on intentional two-finger twist and crosses +/-pi without jumping', () => {
+    const tracker = new TwoFingerGestureTracker({ twistThresholdRad: 0.05 });
+    // Start near angle = +pi (p2 to the left of p1).
+    tracker.start({ x: 200, y: 200 }, { x: 100, y: 202 });
+
+    // Twist clockwise past -pi boundary (p2 moves up so dy becomes negative).
+    const step1 = tracker.update({ x: 200, y: 200 }, { x: 102, y: 185 });
+    expect(step1.twistRad).toBeGreaterThan(0);
+    expect(step1.twistRad).toBeLessThan(0.25);
+
+    // Next clockwise step tracks 1:1 with no further deadzone.
+    const step2 = tracker.update({ x: 200, y: 200 }, { x: 106, y: 168 });
+    expect(step2.twistRad).toBeGreaterThan(0.1);
+    expect(step2.twistRad).toBeLessThan(0.25);
+  });
+
+  test('skips noisy twist angle when fingers are closer than minTwistSpanPx', () => {
+    const tracker = new TwoFingerGestureTracker({ minTwistSpanPx: 24 });
+    tracker.start({ x: 100, y: 100 }, { x: 110, y: 100 });
+    const d = tracker.update({ x: 100, y: 100 }, { x: 100, y: 110 });
+    expect(d.twistRad).toBe(0);
   });
 });

@@ -19,8 +19,11 @@ import {
 } from './gpu-profile';
 import {
   DoubleTapDetector,
+  TwoFingerGestureTracker,
   applyFirstPersonLook,
+  applyThirdPersonOrbit,
   computeFlyDestination,
+  resolveThirdPersonPivot,
   type NavigationMode,
   type SurfaceHit,
 } from './room-navigation';
@@ -280,19 +283,19 @@ export class Viewport {
   private savedFreeView: { view: CameraView; fov: number } | null = null;
   private onPhotoExit: (() => void) | null = null;
   private readonly defaultFov = 48;
-  // First-person room navigation & double-tap-to-fly in inspect mode.
+  // Hybrid 1st/3rd-person navigation: 1-finger look + double-tap fly + 2-finger twist/pinch/pan (and Alt+drag orbit).
   private navigationMode: NavigationMode = 'first-person';
   private leftButtonFree = false;
   private doubleTapFlyEnabled = true;
   private surfacePicker: ((clientX: number, clientY: number) => SurfaceHit | null) | null = null;
   private readonly doubleTap = new DoubleTapDetector();
+  private readonly twoFinger = new TwoFingerGestureTracker();
   private readonly activePointers = new Map<number, { x: number; y: number; button: number; pointerType: string }>();
-  private fpDragKind: 'look' | 'pan' | null = null;
+  private fpDragKind: 'look' | 'pan' | 'orbit' | null = null;
   private fpLastX = 0;
   private fpLastY = 0;
-  private fpPrevPinchDist = 0;
-  private fpPrevMidX = 0;
-  private fpPrevMidY = 0;
+  private fpTwoFingerIds: [number, number] | null = null;
+  private fpOrbitPivot: THREE.Vector3 | null = null;
   private fpPendingDx = 0;
   private fpPendingDy = 0;
   private readonly fpLookDistance = 1.5;
@@ -508,6 +511,9 @@ export class Viewport {
     this.fpDragKind = null;
     this.fpPendingDx = 0;
     this.fpPendingDy = 0;
+    this.fpTwoFingerIds = null;
+    this.fpOrbitPivot = null;
+    this.twoFinger.reset();
     this.activePointers.clear();
     if (mode === 'first-person') {
       this.controls.enabled = false;
@@ -693,7 +699,85 @@ export class Viewport {
     this.camera.lookAt(this.controls.target);
   }
 
-  private panScreenSpace(deltaX: number, deltaY: number) {
+  private dollyFromPinch(pinchScale: number) {
+    if (!Number.isFinite(pinchScale) || pinchScale <= 0 || Math.abs(pinchScale - 1) < 1e-4) return;
+    const refDist = this.fpOrbitPivot
+      ? Math.max(0.45, Math.min(35, this.camera.position.distanceTo(this.fpOrbitPivot)))
+      : Math.max(1.0, Math.min(20, this.modelScale()));
+    const rawStep = (1 - 1 / pinchScale) * refDist;
+    const maxStep = refDist * 0.45;
+    const step = Math.max(-maxStep, Math.min(maxStep, rawStep));
+    if (Math.abs(step) > 1e-5) this.dollyForward(step);
+  }
+
+  private sceneBoundingSphere(): THREE.Sphere | null {
+    const box = new THREE.Box3();
+    if (this.object && this.object.visible && this.hasGeometry && this.geometry.boundingBox) {
+      box.union(this.geometry.boundingBox);
+    }
+    if (this.instances.children.length > 0) {
+      this.instances.updateMatrixWorld(true);
+      box.expandByObject(this.instances);
+    }
+    for (const entry of this.overlayClouds.values()) {
+      if (entry.points.visible && entry.geometry.boundingBox) {
+        box.union(entry.geometry.boundingBox);
+      }
+    }
+    if (box.isEmpty()) return null;
+    const sphere = new THREE.Sphere();
+    box.getBoundingSphere(sphere);
+    return sphere;
+  }
+
+  private resolveOrbitPivot(clientX: number, clientY: number): THREE.Vector3 {
+    const fwd = new THREE.Vector3();
+    this.camera.getWorldDirection(fwd);
+    const sphere = this.sceneBoundingSphere();
+    let surfaceHit = this.pickSurface(clientX, clientY);
+    if (!surfaceHit) {
+      const r = this.canvas.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        surfaceHit = this.pickSurface(r.left + r.width * 0.5, r.top + r.height * 0.5);
+      }
+    }
+    const pivot = resolveThirdPersonPivot({
+      cameraPos: this.camera.position.toArray() as Vec3,
+      cameraForward: fwd.toArray() as Vec3,
+      selectionCenter: this.selected.length > 0 ? this.gizmoCenter : null,
+      sceneCenter: sphere ? (sphere.center.toArray() as Vec3) : null,
+      sceneRadius: sphere ? sphere.radius : 0,
+      surfaceHit,
+      fallbackDistance: Math.max(1.5, Math.min(6, this.modelScale() * 0.8)),
+    });
+    return new THREE.Vector3(...pivot);
+  }
+
+  private applyOrbitDelta(yawDeltaRad: number, pitchDeltaRad: number) {
+    if (Math.abs(yawDeltaRad) < 1e-7 && Math.abs(pitchDeltaRad) < 1e-7) return;
+    if (!this.fpOrbitPivot) {
+      const r = this.canvas.getBoundingClientRect();
+      this.fpOrbitPivot = this.resolveOrbitPivot(r.left + r.width * 0.5, r.top + r.height * 0.5);
+    }
+    const fwd = new THREE.Vector3();
+    this.camera.getWorldDirection(fwd);
+    const next = applyThirdPersonOrbit({
+      cameraPos: this.camera.position.toArray() as Vec3,
+      cameraForward: fwd.toArray() as Vec3,
+      pivot: this.fpOrbitPivot.toArray() as Vec3,
+      yawDeltaRad,
+      pitchDeltaRad,
+    });
+    this.camera.position.set(...next.position);
+    this.controls.target.set(
+      next.position[0] + next.forward[0] * this.fpLookDistance,
+      next.position[1] + next.forward[1] * this.fpLookDistance,
+      next.position[2] + next.forward[2] * this.fpLookDistance,
+    );
+    this.camera.lookAt(this.controls.target);
+  }
+
+  private panScreenSpace(deltaX: number, deltaY: number, shiftPivot = false) {
     const scale = Math.max(0.002, Math.min(0.025, this.modelScale() * 0.0022));
     const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
     const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).normalize();
@@ -702,6 +786,9 @@ export class Viewport {
       .addScaledVector(up, deltaY * scale);
     this.camera.position.add(delta);
     this.controls.target.add(delta);
+    if (shiftPivot && this.fpOrbitPivot) {
+      this.fpOrbitPivot.add(delta);
+    }
     this.camera.lookAt(this.controls.target);
   }
 
@@ -719,17 +806,22 @@ export class Viewport {
       this.fpPendingDy = 0;
       this.cameraAnim = null;
       this.cancelActivePhotoOnInteraction();
-      const [p1, p2] = Array.from(this.activePointers.values());
-      this.fpPrevPinchDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-      this.fpPrevMidX = (p1.x + p2.x) * 0.5;
-      this.fpPrevMidY = (p1.y + p2.y) * 0.5;
+      if (!this.leftButtonFree) {
+        try { this.canvas.setPointerCapture(e.pointerId); } catch { /* synthetic or already captured */ }
+      }
+      const entries = Array.from(this.activePointers.entries());
+      this.fpTwoFingerIds = [entries[0][0], entries[1][0]];
+      const p1 = entries[0][1];
+      const p2 = entries[1][1];
+      this.twoFinger.start(p1, p2);
+      this.fpOrbitPivot = this.resolveOrbitPivot((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
       return;
     }
 
     if (this.activePointers.size === 1) {
-      let kind: 'look' | 'pan' | null = null;
+      let kind: 'look' | 'pan' | 'orbit' | null = null;
       if (e.button === 0 && !this.leftButtonFree) {
-        kind = 'look';
+        kind = e.altKey ? 'orbit' : 'look';
       } else if (e.button === 2) {
         kind = this.leftButtonFree ? 'look' : 'pan';
       } else if (e.button === 1) {
@@ -743,6 +835,7 @@ export class Viewport {
         this.fpPendingDy = 0;
         this.cameraAnim = null;
         this.cancelActivePhotoOnInteraction();
+        this.fpOrbitPivot = kind === 'orbit' ? this.resolveOrbitPivot(e.clientX, e.clientY) : null;
         if (!this.leftButtonFree || e.button !== 0) {
           try { this.canvas.setPointerCapture(e.pointerId); } catch { /* synthetic or already captured */ }
         }
@@ -761,17 +854,20 @@ export class Viewport {
     }
     if (this.navigationMode !== 'first-person') return;
 
-    if (this.activePointers.size === 2) {
-      const [p1, p2] = Array.from(this.activePointers.values());
-      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-      const midX = (p1.x + p2.x) * 0.5;
-      const midY = (p1.y + p2.y) * 0.5;
-      const dollyDelta = (dist - this.fpPrevPinchDist) * Math.max(0.005, Math.min(0.03, this.modelScale() * 0.004));
-      if (Math.abs(dollyDelta) > 1e-5) this.dollyForward(dollyDelta);
-      this.panScreenSpace(midX - this.fpPrevMidX, midY - this.fpPrevMidY);
-      this.fpPrevPinchDist = dist;
-      this.fpPrevMidX = midX;
-      this.fpPrevMidY = midY;
+    if (this.activePointers.size === 2 && this.fpTwoFingerIds) {
+      const p1 = this.activePointers.get(this.fpTwoFingerIds[0]);
+      const p2 = this.activePointers.get(this.fpTwoFingerIds[1]);
+      if (!p1 || !p2) return;
+      const delta = this.twoFinger.update(p1, p2);
+      if (Math.abs(delta.twistRad) > 1e-6) {
+        this.applyOrbitDelta(delta.twistRad, 0);
+      }
+      if (Math.abs(delta.pinchDeltaPx) > 1e-4) {
+        this.dollyFromPinch(delta.pinchScale);
+      }
+      if (Math.abs(delta.panDx) > 1e-4 || Math.abs(delta.panDy) > 1e-4) {
+        this.panScreenSpace(delta.panDx, delta.panDy, true);
+      }
       return;
     }
 
@@ -783,6 +879,8 @@ export class Viewport {
       if (this.fpDragKind === 'look') {
         this.fpPendingDx += dx;
         this.fpPendingDy += dy;
+      } else if (this.fpDragKind === 'orbit') {
+        this.applyOrbitDelta(-dx * 0.006, dy * 0.006);
       } else {
         this.panScreenSpace(dx, dy);
       }
@@ -794,8 +892,13 @@ export class Viewport {
     try {
       if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
     } catch { /* ignore */ }
+    if (this.activePointers.size < 2) {
+      this.fpTwoFingerIds = null;
+      this.twoFinger.reset();
+    }
     if (this.activePointers.size === 0) {
       this.fpDragKind = null;
+      this.fpOrbitPivot = null;
     } else if (this.activePointers.size === 1) {
       const remaining = this.activePointers.values().next().value;
       if (remaining) {
@@ -803,6 +906,7 @@ export class Viewport {
         this.fpLastY = remaining.y;
       }
       this.fpDragKind = null;
+      this.fpOrbitPivot = null;
     }
     if (!this.leftButtonFree && this.doubleTapFlyEnabled) {
       const tap = this.doubleTap.onPointerUp(e.pointerId, e.clientX, e.clientY, performance.now());
@@ -814,7 +918,14 @@ export class Viewport {
 
   private onNavPointerCancel(e: PointerEvent) {
     this.activePointers.delete(e.pointerId);
-    if (this.activePointers.size === 0) this.fpDragKind = null;
+    if (this.activePointers.size < 2) {
+      this.fpTwoFingerIds = null;
+      this.twoFinger.reset();
+    }
+    if (this.activePointers.size === 0) {
+      this.fpDragKind = null;
+      this.fpOrbitPivot = null;
+    }
     this.doubleTap.onPointerCancel(e.pointerId);
   }
 

@@ -29,12 +29,20 @@ export {
 } from './camera-flight';
 export {
   DoubleTapDetector,
+  TwoFingerGestureTracker,
   applyFirstPersonLook,
+  applyThirdPersonOrbit,
   computeFlyDestination,
+  resolveThirdPersonPivot,
+  shortestAngleDelta,
   type DoubleTapOptions,
   type FlyDestinationOptions,
   type NavigationMode,
   type SurfaceHit,
+  type ThirdPersonOrbitOptions,
+  type ThirdPersonPivotOptions,
+  type TwoFingerDelta,
+  type TwoFingerGestureOptions,
 } from './room-navigation';
 export {
   FrameBudgetMonitor,

@@ -297,7 +297,7 @@ for (const b of document.querySelectorAll<HTMLButtonElement>('#navMode button'))
     for (const other of document.querySelectorAll('#navMode button')) {
       other.setAttribute('aria-pressed', String(other === b));
     }
-    status(next === 'first-person' ? 'First-person room view: swipe to look around, double-tap to fly' : 'Pedestal orbit view');
+    status(next === 'first-person' ? 'Hybrid view: 1-finger 1st-person look, 2-finger twist (or Alt+drag) rotates model, double-tap flies' : 'Pedestal orbit view');
   });
 }
 
