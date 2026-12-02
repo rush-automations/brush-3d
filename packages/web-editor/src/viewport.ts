@@ -41,6 +41,19 @@ export interface CameraView { position: Vec3; target: Vec3 }
 
 export type CameraPreset = 'iso' | 'top' | 'front' | 'side' | 'eye';
 
+export type SceneLightKind = 'point' | 'spot' | 'directional';
+
+export interface SceneLightSpec {
+  id: string;
+  name: string;
+  kind: SceneLightKind;
+  color: string;
+  intensity: number;
+  position: Vec3;
+  target?: Vec3;
+  enabled: boolean;
+}
+
 /** A placed instance: which object it shows, and its object-to-world matrix (column-major, from the engine). */
 export interface InstanceView { id: string; object: string; matrix: ArrayLike<number> }
 
@@ -226,6 +239,8 @@ export class Viewport {
   private activeTier: RenderTier;
   private autoDegraded = false;
   private lightingPreset: LightingPreset = 'studio';
+  private brightness = 1;
+  private baseLightingEnabled = true;
   private renderStatusListener: ((status: RenderStatus) => void) | null = null;
   private readonly frameMonitor = new FrameBudgetMonitor();
   private lastRenderFrameAt = 0;
@@ -235,6 +250,14 @@ export class Viewport {
   private readonly rimLight: THREE.DirectionalLight;
   private keyLightDir = new THREE.Vector3(0.55, 0.92, 0.45).normalize();
   private envRenderTarget: THREE.WebGLRenderTarget | null = null;
+  private readonly customLights = new Map<string, {
+    spec: SceneLightSpec;
+    light: THREE.PointLight | THREE.SpotLight | THREE.DirectionalLight;
+    target?: THREE.Object3D;
+    marker: THREE.Mesh;
+  }>();
+  private nextLightNumber = 1;
+  private showLightMarkers = false;
   private readonly shadowCatcherMaterial = new THREE.ShadowMaterial({ opacity: 0.15, depthWrite: false });
   private readonly shadowCatcher: THREE.Mesh;
   private readonly cursor: THREE.Mesh;
@@ -1241,6 +1264,21 @@ export class Viewport {
     if (this.home) this.setView(this.home);
   }
 
+  /** Sets or clears the saved home/default view for this scene, optionally moving the camera there immediately. */
+  setHomeView(view: CameraView | null, apply = false) {
+    if (!view) {
+      this.home = null;
+      return;
+    }
+    this.home = { position: [...view.position], target: [...view.target] };
+    if (apply) this.setView(this.home);
+  }
+
+  /** Returns the current home/default view if one is set. */
+  getHomeView(): CameraView | null {
+    return this.home ? { position: [...this.home.position], target: [...this.home.target] } : null;
+  }
+
   getView(): CameraView {
     return { position: this.camera.position.toArray() as Vec3, target: this.controls.target.toArray() as Vec3 };
   }
@@ -1290,6 +1328,8 @@ export class Viewport {
       detectedTier: this.detectedTier,
       activeTier: this.activeTier,
       lightingPreset: this.lightingPreset,
+      brightness: this.brightness,
+      baseLightingEnabled: this.baseLightingEnabled,
       cadEdges: this.cadEdgesEnabled,
       gpuLabel: formatGpuLabel(this.gpuCaps.renderer),
       webgpuAvailable: this.gpuCaps.webgpuAvailable,
@@ -1320,6 +1360,150 @@ export class Viewport {
     return this.emitRenderStatus();
   }
 
+  /** Scales viewport brightness (exposure multiplier, clamped to 0.1..2.5, default 1.0). */
+  setBrightness(brightness: number): RenderStatus {
+    this.brightness = Math.max(0.1, Math.min(2.5, Number.isFinite(brightness) ? brightness : 1));
+    const cfg = resolveRenderTierConfig(this.activeTier);
+    this.renderer.toneMappingExposure = cfg.exposure * this.brightness;
+    return this.emitRenderStatus();
+  }
+
+  /** Enables or disables the built-in studio lighting rig (hemi, key, fill, rim, and IBL). */
+  setBaseLightingEnabled(enabled: boolean): RenderStatus {
+    this.baseLightingEnabled = enabled;
+    this.applyRenderTier(this.activeTier);
+    this.applyLightingRig(this.lightingPreset);
+    return this.emitRenderStatus();
+  }
+
+  /** Shows or hides 3D helper markers for user-added lights. */
+  setLightMarkersVisible(visible: boolean) {
+    this.showLightMarkers = visible;
+    for (const entry of this.customLights.values()) {
+      entry.marker.visible = visible && entry.spec.enabled;
+    }
+  }
+
+  /** Returns a snapshot of all user-added scene lights. */
+  getLights(): SceneLightSpec[] {
+    return Array.from(this.customLights.values(), ({ spec }) => ({
+      ...spec,
+      position: [...spec.position],
+      ...(spec.target ? { target: [...spec.target] } : {}),
+    }));
+  }
+
+  /** Adds a user-configurable point, spot, or directional light to the scene. */
+  addLight(input: Partial<Omit<SceneLightSpec, 'id'>> = {}): SceneLightSpec {
+    const kind: SceneLightKind = input.kind ?? 'point';
+    const index = this.nextLightNumber++;
+    const id = `light-${index}-${Math.random().toString(36).slice(2, 7)}`;
+    const defaultPos: Vec3 = [
+      Number(this.controls.target.x.toFixed(2)),
+      Number((this.controls.target.y + 1.8).toFixed(2)),
+      Number(this.controls.target.z.toFixed(2)),
+    ];
+    const defaultTarget: Vec3 = [
+      Number(this.controls.target.x.toFixed(2)),
+      Number(this.controls.target.y.toFixed(2)),
+      Number(this.controls.target.z.toFixed(2)),
+    ];
+    const spec: SceneLightSpec = {
+      id,
+      name: input.name ?? `${kind === 'point' ? 'Point' : kind === 'spot' ? 'Spot' : 'Directional'} ${index}`,
+      kind,
+      color: input.color ?? '#fff5e4',
+      intensity: input.intensity ?? (kind === 'directional' ? 1.0 : 2.2),
+      position: input.position ? [...input.position] : defaultPos,
+      ...(kind !== 'point' ? { target: input.target ? [...input.target] : defaultTarget } : {}),
+      enabled: input.enabled ?? true,
+    };
+
+    let light: THREE.PointLight | THREE.SpotLight | THREE.DirectionalLight;
+    let targetObj: THREE.Object3D | undefined;
+    if (kind === 'spot') {
+      const spot = new THREE.SpotLight(spec.color, spec.intensity, 0, Math.PI / 5, 0.35, 1.5);
+      spot.target.position.set(...(spec.target ?? defaultTarget));
+      this.scene.add(spot.target);
+      targetObj = spot.target;
+      light = spot;
+    } else if (kind === 'directional') {
+      const dir = new THREE.DirectionalLight(spec.color, spec.intensity);
+      dir.target.position.set(...(spec.target ?? defaultTarget));
+      this.scene.add(dir.target);
+      targetObj = dir.target;
+      light = dir;
+    } else {
+      light = new THREE.PointLight(spec.color, spec.intensity, 0, 1.5);
+    }
+    light.position.set(...spec.position);
+    light.visible = spec.enabled;
+    this.scene.add(light);
+
+    const markerMat = new THREE.MeshBasicMaterial({ color: spec.color });
+    const marker = new THREE.Mesh(new THREE.SphereGeometry(0.08, 12, 12), markerMat);
+    marker.position.set(...spec.position);
+    marker.visible = this.showLightMarkers && spec.enabled;
+    this.scene.add(marker);
+
+    this.customLights.set(id, { spec, light, target: targetObj, marker });
+    return { ...spec, position: [...spec.position], ...(spec.target ? { target: [...spec.target] } : {}) };
+  }
+
+  /** Updates an existing user-added light's properties. */
+  updateLight(id: string, patch: Partial<Omit<SceneLightSpec, 'id' | 'kind'>>): SceneLightSpec | null {
+    const entry = this.customLights.get(id);
+    if (!entry) return null;
+    const { spec, light, target, marker } = entry;
+    if (patch.name !== undefined) spec.name = patch.name;
+    if (patch.color !== undefined) {
+      spec.color = patch.color;
+      light.color.set(patch.color);
+      (marker.material as THREE.MeshBasicMaterial).color.set(patch.color);
+    }
+    if (patch.intensity !== undefined) {
+      spec.intensity = Math.max(0, Math.min(20, patch.intensity));
+      light.intensity = spec.intensity;
+    }
+    if (patch.position !== undefined) {
+      spec.position = [...patch.position];
+      light.position.set(...spec.position);
+      marker.position.set(...spec.position);
+    }
+    if (patch.target !== undefined && target) {
+      spec.target = [...patch.target];
+      target.position.set(...spec.target);
+      target.updateMatrixWorld();
+    }
+    if (patch.enabled !== undefined) {
+      spec.enabled = patch.enabled;
+      light.visible = patch.enabled;
+      marker.visible = this.showLightMarkers && patch.enabled;
+    }
+    return { ...spec, position: [...spec.position], ...(spec.target ? { target: [...spec.target] } : {}) };
+  }
+
+  /** Removes a user-added light from the scene. */
+  removeLight(id: string): boolean {
+    const entry = this.customLights.get(id);
+    if (!entry) return false;
+    this.scene.remove(entry.light);
+    entry.light.dispose();
+    if (entry.target) this.scene.remove(entry.target);
+    this.scene.remove(entry.marker);
+    entry.marker.geometry.dispose();
+    (entry.marker.material as THREE.Material).dispose();
+    this.customLights.delete(id);
+    return true;
+  }
+
+  /** Removes all user-added lights from the scene. */
+  clearLights() {
+    for (const id of Array.from(this.customLights.keys())) {
+      this.removeLight(id);
+    }
+  }
+
   /** Toggles crisp angle-thresholded CAD crease edges on the model and placed objects (skipped on >150k-face scans). */
   setCadEdges(enabled: boolean): RenderStatus {
     this.cadEdgesEnabled = enabled;
@@ -1338,13 +1522,13 @@ export class Viewport {
     const cfg = resolveRenderTierConfig(tier);
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     this.renderer.setPixelRatio(Math.min(dpr, cfg.maxPixelRatio));
-    this.renderer.toneMappingExposure = cfg.exposure;
+    this.renderer.toneMappingExposure = cfg.exposure * this.brightness;
 
     const prevShadowType = this.renderer.shadowMap.type;
     const nextShadowType = cfg.softShadows ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
     this.renderer.shadowMap.enabled = cfg.shadows;
     this.renderer.shadowMap.type = nextShadowType;
-    this.keyLight.castShadow = cfg.shadows;
+    this.keyLight.castShadow = cfg.shadows && this.baseLightingEnabled;
     if (
       this.keyLight.shadow.mapSize.width !== cfg.shadowMapSize ||
       this.keyLight.shadow.mapSize.height !== cfg.shadowMapSize ||
@@ -1355,7 +1539,7 @@ export class Viewport {
       this.keyLight.shadow.map = null;
     }
 
-    if (cfg.ibl) {
+    if (cfg.ibl && this.baseLightingEnabled) {
       if (!this.envRenderTarget) {
         const pmrem = new THREE.PMREMGenerator(this.renderer);
         const envScene = new RoomEnvironment();
@@ -1367,7 +1551,7 @@ export class Viewport {
     } else {
       this.scene.environment = null;
     }
-    this.surface.envMapIntensity = cfg.envIntensity;
+    this.surface.envMapIntensity = this.baseLightingEnabled ? cfg.envIntensity : 0;
     this.surface.needsUpdate = true;
     this.shadowCatcher.visible = cfg.groundShadowCatcher && (this.hasGeometry || this.instances.children.length > 0);
     this.updateShadowRig();
@@ -1375,46 +1559,50 @@ export class Viewport {
 
   private applyLightingRig(preset: LightingPreset) {
     const cfg = resolveRenderTierConfig(this.activeTier);
-    const noIblBoost = cfg.ibl ? 1 : 1.45;
+    const noIblBoost = cfg.ibl ? 1 : 1.3;
+    this.hemiLight.visible = this.baseLightingEnabled;
+    this.keyLight.visible = this.baseLightingEnabled;
+    this.fillLight.visible = this.baseLightingEnabled;
+    this.rimLight.visible = this.baseLightingEnabled;
     if (preset === 'daylight') {
       this.hemiLight.color.setHex(0xdbeafe);
       this.hemiLight.groundColor.setHex(0x7c7468);
-      this.hemiLight.intensity = 0.92 * noIblBoost;
+      this.hemiLight.intensity = 0.64 * noIblBoost;
       this.keyLight.color.setHex(0xfff5e0);
-      this.keyLight.intensity = 2.2;
+      this.keyLight.intensity = 1.55;
       this.keyLightDir.set(0.75, 1.15, 0.55).normalize();
       this.fillLight.color.setHex(0xbfdbfe);
-      this.fillLight.intensity = 0.42;
+      this.fillLight.intensity = 0.3;
       this.rimLight.color.setHex(0xe0f2fe);
-      this.rimLight.intensity = 0.25;
+      this.rimLight.intensity = 0.18;
       this.surface.roughness = 0.76;
       this.surface.metalness = 0.04;
       this.shadowCatcherMaterial.opacity = 0.2;
     } else if (preset === 'warm-interior') {
       this.hemiLight.color.setHex(0xfff3e0);
       this.hemiLight.groundColor.setHex(0x6f5e53);
-      this.hemiLight.intensity = 0.85 * noIblBoost;
+      this.hemiLight.intensity = 0.6 * noIblBoost;
       this.keyLight.color.setHex(0xffddb5);
-      this.keyLight.intensity = 1.8;
+      this.keyLight.intensity = 1.3;
       this.keyLightDir.set(0.35, 1.0, 0.48).normalize();
       this.fillLight.color.setHex(0xfde68a);
-      this.fillLight.intensity = 0.42;
+      this.fillLight.intensity = 0.3;
       this.rimLight.color.setHex(0xfed7aa);
-      this.rimLight.intensity = 0.3;
+      this.rimLight.intensity = 0.22;
       this.surface.roughness = 0.68;
       this.surface.metalness = 0.06;
       this.shadowCatcherMaterial.opacity = 0.16;
     } else if (preset === 'clay-cad') {
       this.hemiLight.color.setHex(0xffffff);
       this.hemiLight.groundColor.setHex(0x707784);
-      this.hemiLight.intensity = 0.78 * noIblBoost;
+      this.hemiLight.intensity = 0.56 * noIblBoost;
       this.keyLight.color.setHex(0xffffff);
-      this.keyLight.intensity = 1.9;
+      this.keyLight.intensity = 1.35;
       this.keyLightDir.set(0.5, 0.85, 0.62).normalize();
       this.fillLight.color.setHex(0xcbd5e1);
-      this.fillLight.intensity = 0.56;
+      this.fillLight.intensity = 0.4;
       this.rimLight.color.setHex(0xf8fafc);
-      this.rimLight.intensity = 0.45;
+      this.rimLight.intensity = 0.32;
       this.surface.roughness = 0.56;
       this.surface.metalness = 0.08;
       this.shadowCatcherMaterial.opacity = 0.18;
@@ -1422,14 +1610,14 @@ export class Viewport {
       // 'studio'
       this.hemiLight.color.setHex(0xfcfcff);
       this.hemiLight.groundColor.setHex(0x8b8e99);
-      this.hemiLight.intensity = 0.88 * noIblBoost;
+      this.hemiLight.intensity = 0.62 * noIblBoost;
       this.keyLight.color.setHex(0xfffaf2);
-      this.keyLight.intensity = 1.68;
+      this.keyLight.intensity = 1.22;
       this.keyLightDir.set(0.55, 0.92, 0.45).normalize();
       this.fillLight.color.setHex(0xdbeafe);
-      this.fillLight.intensity = 0.5;
+      this.fillLight.intensity = 0.35;
       this.rimLight.color.setHex(0xffffff);
-      this.rimLight.intensity = 0.35;
+      this.rimLight.intensity = 0.24;
       this.surface.roughness = 0.72;
       this.surface.metalness = 0.05;
       this.shadowCatcherMaterial.opacity = 0.15;
@@ -1910,6 +2098,7 @@ export class Viewport {
     this.flyMarker.geometry.dispose();
     this.flyMarkerMaterial.dispose();
     this.envRenderTarget?.dispose();
+    this.clearLights();
     this.keyLight.shadow.map?.dispose();
     this.shadowCatcher.geometry.dispose();
     this.shadowCatcherMaterial.dispose();

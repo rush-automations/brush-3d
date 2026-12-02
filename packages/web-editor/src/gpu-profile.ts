@@ -39,6 +39,8 @@ export interface RenderStatus {
   detectedTier: RenderTier;
   activeTier: RenderTier;
   lightingPreset: LightingPreset;
+  brightness: number;
+  baseLightingEnabled: boolean;
   cadEdges: boolean;
   gpuLabel: string;
   webgpuAvailable: boolean;
@@ -94,10 +96,10 @@ export function resolveRenderTierConfig(tier: RenderTier): RenderTierConfig {
         shadowMapSize: 2048,
         softShadows: true,
         ibl: true,
-        envIntensity: 0.62,
+        envIntensity: 0.42,
         groundShadowCatcher: true,
         maxPixelRatio: 2,
-        exposure: 1.04,
+        exposure: 0.86,
       };
     case 'medium':
       return {
@@ -106,10 +108,10 @@ export function resolveRenderTierConfig(tier: RenderTier): RenderTierConfig {
         shadowMapSize: 1024,
         softShadows: false,
         ibl: true,
-        envIntensity: 0.48,
+        envIntensity: 0.34,
         groundShadowCatcher: true,
         maxPixelRatio: 1.5,
-        exposure: 1.02,
+        exposure: 0.84,
       };
     case 'low':
       return {
@@ -121,7 +123,7 @@ export function resolveRenderTierConfig(tier: RenderTier): RenderTierConfig {
         envIntensity: 0,
         groundShadowCatcher: false,
         maxPixelRatio: 1,
-        exposure: 1.0,
+        exposure: 0.82,
       };
   }
 }

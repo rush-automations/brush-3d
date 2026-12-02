@@ -75,9 +75,12 @@ describe('On-device GPU capability tiering', () => {
 
     expect(hi.shadows && hi.softShadows && hi.ibl && hi.groundShadowCatcher).toBe(true);
     expect(hi.shadowMapSize).toBe(2048);
+    expect(hi.exposure).toBeLessThanOrEqual(0.9);
     expect(med.shadows && med.ibl).toBe(true);
     expect(med.shadowMapSize).toBe(1024);
+    expect(med.exposure).toBeLessThanOrEqual(0.9);
     expect(lo.shadows || lo.ibl || lo.groundShadowCatcher).toBe(false);
+    expect(lo.exposure).toBeLessThanOrEqual(0.9);
     expect(stepDownTier('high')).toBe('medium');
     expect(stepDownTier('medium')).toBe('low');
     expect(stepDownTier('low')).toBe('low');

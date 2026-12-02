@@ -10,6 +10,8 @@ export {
   type OverlayCloudData,
   type OverlayCloudStyle,
   type PhotoCameraSpec,
+  type SceneLightKind,
+  type SceneLightSpec,
   type Vec3,
 } from './viewport';
 export {
