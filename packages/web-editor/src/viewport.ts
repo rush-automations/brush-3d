@@ -997,7 +997,11 @@ export class Viewport {
     }
     this.rebuildModelCadEdges();
     this.updateShadowRig();
-    if (!this.home) this.frame();
+    if (!this.home) {
+      this.frame();
+    } else if (this.hasGeometry && this.geometry.boundingSphere && this.geometry.boundingSphere.radius >= 1e-4) {
+      this.configureCameraBounds(Math.max(this.geometry.boundingSphere.radius, 0.5));
+    }
   }
 
   /** Shows or hides the editable mesh layer (while keeping LiDAR / photo overlays visible). */
@@ -1039,7 +1043,7 @@ export class Viewport {
     this.overlayCloudGroup.add(points);
     this.overlayClouds.set(id, { points, geometry: g, material });
     // If the editable mesh is empty, reframe onto the newly overlaid LiDAR cloud.
-    if (!this.hasGeometry && points.visible) this.frame();
+    if (!this.home && !this.hasGeometry && points.visible) this.frame();
   }
 
   /** Updates visibility, opacity, or point size for an existing LiDAR overlay layer. */
@@ -1185,6 +1189,11 @@ export class Viewport {
     const distance = radius / Math.sin((this.camera.fov * Math.PI) / 360);
     const position = sphere.center.clone().add(new THREE.Vector3(0.58, 0.48, 0.68).normalize().multiplyScalar(distance * 0.95));
     this.home = { position: position.toArray() as Vec3, target: sphere.center.toArray() as Vec3 };
+    this.configureCameraBounds(radius);
+    this.setView(this.home);
+  }
+
+  private configureCameraBounds(radius: number) {
     this.camera.near = Math.max(0.005, radius / 1000);
     this.camera.far = Math.max(250, radius * 120);
     this.camera.updateProjectionMatrix();
@@ -1192,7 +1201,6 @@ export class Viewport {
     this.controls.maxDistance = Math.max(50, radius * 14);
     this.dotSize = radius / 450;
     this.setPointSize(1);
-    this.setView(this.home);
   }
 
   /** Smoothly animates the camera to a named architectural preset. */
