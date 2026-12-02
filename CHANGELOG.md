@@ -34,9 +34,10 @@ Before 1.0, a change in behaviour bumps the minor version.
 - `bindings/wasm`: `splatCount`, `splats`, `splatColors` and `measure`; `state()` reports the splat count.
 - `bindings/swift`: `brush_document_splat_count`, `brush_document_splats` and `brush_document_splat_colors` (borrowed,
   cached flat buffers) and `brush_document_measure`; Swift `splatCount`, `withSplats`, `measure()` and `DocState.splats`.
-- `.github/workflows/release.yml`: tag builds for every target — CLI binaries (Linux/macOS/Windows), the wasm
-  npm package, the web demo, studio desktop bundles, the studio web bundle and the iOS XCFramework — attached
-  to the GitHub release. `.github/workflows/pages.yml` deploys the demo to GitHub Pages from main.
+- `.github/workflows/release.yml`: manual `workflow_dispatch` release workflow building the static web demo archive
+  (`apps/demo` + `/builder/`) and native `Brush Studio` desktop bundles for Linux (`x86_64` `.tar.gz`), macOS
+  (universal `.app` inside `.dmg`), and Windows (`x86_64` `.zip`) with `SHA256SUMS.txt`.
+  `.github/workflows/pages.yml` deploys the web demo to GitHub Pages from `main`.
 
 ## 0.3.0 (ops 0.3.0): unreleased
 

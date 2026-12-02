@@ -20,6 +20,24 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Conformance runs on every OS: the same ops must give the same hashes on Linux, macOS and Windows.
       - run: cargo test --workspace
+      - name: Install Linux windowing headers for Brush Studio
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+      - name: Brush Studio desktop checks
+        run: |
+          cargo fmt --manifest-path apps/studio/Cargo.toml --all --check
+          cargo clippy --manifest-path apps/studio/Cargo.toml --all-targets --locked -- -D warnings
 
   wasm:
     runs-on: ubuntu-latest

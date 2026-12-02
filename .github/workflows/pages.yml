@@ -1,0 +1,71 @@
+name: demo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.15.1
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build wasm engine package
+        working-directory: bindings/wasm
+        run: bun install --frozen-lockfile && bun run build
+
+      - name: Build web demo
+        working-directory: apps/demo
+        run: bun install --frozen-lockfile && bun run build
+
+      - name: Build Simple Builder
+        working-directory: apps/builder
+        run: bun install --frozen-lockfile && bun run build
+
+      - name: Stage GitHub Pages site
+        run: |
+          set -euo pipefail
+          mkdir -p _site/builder
+          cp -R apps/demo/dist/. _site/
+          cp -R apps/builder/dist/. _site/builder/
+          touch _site/.nojekyll
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

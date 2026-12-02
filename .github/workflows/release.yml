@@ -1,0 +1,387 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v0.4.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark release as a pre-release"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Create release as a draft"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      bundle_version: ${{ steps.meta.outputs.bundle_version }}
+    steps:
+      - name: Validate release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG#"${INPUT_TAG%%[![:space:]]*}"}"
+          tag="${tag%"${tag##*[![:space:]]}"}"
+          if ! [[ "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Invalid release tag '${tag}'. Use letters, numbers, '.', '_', or '-' (e.g. v0.4.0)." >&2
+            exit 1
+          fi
+          if [[ "${tag}" =~ ^[vV]?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            bundle_version="${BASH_REMATCH[1]}"
+          else
+            bundle_version="0.1.0"
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "bundle_version=${bundle_version}" >> "${GITHUB_OUTPUT}"
+
+  web-demo:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.15.1
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build wasm engine package
+        working-directory: bindings/wasm
+        run: bun install --frozen-lockfile && bun run build
+
+      - name: Check wasm conformance and web-editor tests
+        run: |
+          set -euo pipefail
+          (cd bindings/wasm && bun test)
+          (cd packages/web-editor && bun test)
+
+      - name: Build web demo
+        working-directory: apps/demo
+        run: bun install --frozen-lockfile && bun run build
+
+      - name: Build Simple Builder
+        working-directory: apps/builder
+        run: bun install --frozen-lockfile && bun run build
+
+      - name: Package static web demo archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          mkdir -p "${stage}/builder" release-artifacts
+          cp -R apps/demo/dist/. "${stage}/"
+          cp -R apps/builder/dist/. "${stage}/builder/"
+          touch "${stage}/.nojekyll"
+          cp README.md LICENSE-MIT LICENSE-APACHE "${stage}/"
+          archive="${PWD}/release-artifacts/brush-web-demo-${TAG}.zip"
+          (cd "${stage}" && zip -qr "${archive}" .)
+          rm -rf "${stage}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-web-demo
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  desktop-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux windowing and OpenGL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/studio -> target"
+
+      - name: Build Brush Studio (Linux x86_64)
+        run: cargo build --manifest-path apps/studio/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Package Linux desktop archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          pkg_name="BrushStudio-${TAG}-linux-x86_64"
+          stage=$(mktemp -d)
+          mkdir -p "${stage}/${pkg_name}" release-artifacts
+          cp apps/studio/target/x86_64-unknown-linux-gnu/release/brush-studio "${stage}/${pkg_name}/brush-studio"
+          strip "${stage}/${pkg_name}/brush-studio"
+          chmod 0755 "${stage}/${pkg_name}/brush-studio"
+          cat > "${stage}/${pkg_name}/brush-studio.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Brush Studio
+          Comment=Deterministic 3D mesh and splat studio
+          Exec=brush-studio
+          Categories=Graphics;3DGraphics;
+          Terminal=false
+          EOF
+          cp apps/studio/README.md "${stage}/${pkg_name}/README.md"
+          cp LICENSE-MIT LICENSE-APACHE "${stage}/${pkg_name}/"
+          tar -C "${stage}" -czf "release-artifacts/${pkg_name}.tar.gz" "${pkg_name}"
+          rm -rf "${stage}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-linux
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  desktop-macos:
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/studio -> target"
+
+      - name: Build Brush Studio (macOS Universal)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path apps/studio/Cargo.toml --release --locked --target aarch64-apple-darwin
+          cargo build --manifest-path apps/studio/Cargo.toml --release --locked --target x86_64-apple-darwin
+
+      - name: Package macOS .app bundle and .dmg
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BUNDLE_VERSION: ${{ needs.prepare.outputs.bundle_version }}
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          dmg_stage="${stage}/dmg"
+          app_dir="${dmg_stage}/Brush Studio.app"
+          mkdir -p "${app_dir}/Contents/MacOS" release-artifacts
+
+          lipo -create -output "${app_dir}/Contents/MacOS/brush-studio" \
+            apps/studio/target/aarch64-apple-darwin/release/brush-studio \
+            apps/studio/target/x86_64-apple-darwin/release/brush-studio
+          xcrun strip -S "${app_dir}/Contents/MacOS/brush-studio"
+          chmod 0755 "${app_dir}/Contents/MacOS/brush-studio"
+
+          printf 'APPL????' > "${app_dir}/Contents/PkgInfo"
+          cat > "${app_dir}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Brush Studio</string>
+            <key>CFBundleDisplayName</key>
+            <string>Brush Studio</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.rushautomations.brush-studio</string>
+            <key>CFBundleVersion</key>
+            <string>${BUNDLE_VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${BUNDLE_VERSION}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>brush-studio</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "${app_dir}"
+          ln -s /Applications "${dmg_stage}/Applications"
+          cp apps/studio/README.md "${dmg_stage}/README.md"
+          cp LICENSE-MIT LICENSE-APACHE "${dmg_stage}/"
+
+          out_dmg="release-artifacts/BrushStudio-${TAG}-macos-universal.dmg"
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "Brush Studio" -srcfolder "${dmg_stage}" -ov -format UDZO "${out_dmg}"; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "Failed to create DMG after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          rm -rf "${stage}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-macos
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  desktop-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/studio -> target"
+
+      - name: Build Brush Studio (Windows x86_64)
+        run: cargo build --manifest-path apps/studio/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package Windows desktop archive
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgName = "BrushStudio-$env:TAG-windows-x86_64"
+          $stageRoot = Join-Path $env:RUNNER_TEMP "brush-studio-win"
+          $pkgDir = Join-Path $stageRoot $pkgName
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
+
+          Copy-Item "apps/studio/target/x86_64-pc-windows-msvc/release/brush-studio.exe" -Destination (Join-Path $pkgDir "brush-studio.exe")
+          Copy-Item "apps/studio/README.md" -Destination (Join-Path $pkgDir "README.md")
+          Copy-Item "LICENSE-MIT" -Destination (Join-Path $pkgDir "LICENSE-MIT")
+          Copy-Item "LICENSE-APACHE" -Destination (Join-Path $pkgDir "LICENSE-APACHE")
+
+          $zipPath = Join-Path (Resolve-Path "release-artifacts") "$pkgName.zip"
+          Compress-Archive -Path $pkgDir -DestinationPath $zipPath -Force
+          Remove-Item -Recurse -Force $stageRoot
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-windows
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, web-demo, desktop-linux, desktop-macos, desktop-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify artifacts and compute SHA-256 checksums
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "brush-web-demo-${TAG}.zip"
+            "BrushStudio-${TAG}-linux-x86_64.tar.gz"
+            "BrushStudio-${TAG}-macos-universal.dmg"
+            "BrushStudio-${TAG}-windows-x86_64.zip"
+          )
+          for file in "${expected[@]}"; do
+            if [ ! -s "dist/${file}" ]; then
+              echo "Missing expected release artifact: dist/${file}" >&2
+              exit 1
+            fi
+          done
+          (cd dist && sha256sum "${expected[@]}" > SHA256SUMS.txt)
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          DRAFT: ${{ inputs.draft == true && 'true' || 'false' }}
+          PRERELEASE: ${{ inputs.prerelease == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+            edit_flags=(--repo "${GITHUB_REPOSITORY}")
+            if [ "${DRAFT}" = "true" ]; then
+              edit_flags+=(--draft)
+            else
+              edit_flags+=(--draft=false)
+            fi
+            if [ "${PRERELEASE}" = "true" ]; then
+              edit_flags+=(--prerelease)
+            else
+              edit_flags+=(--prerelease=false)
+            fi
+            gh release edit "${TAG}" "${edit_flags[@]}"
+          else
+            create_flags=(
+              --repo "${GITHUB_REPOSITORY}"
+              --target "${GITHUB_SHA}"
+              --title "Brush 3D ${TAG}"
+              --generate-notes
+            )
+            if [ "${DRAFT}" = "true" ]; then
+              create_flags+=(--draft)
+            fi
+            if [ "${PRERELEASE}" = "true" ]; then
+              create_flags+=(--prerelease)
+            fi
+            gh release create "${TAG}" dist/* "${create_flags[@]}"
+          fi
+
+          release_url=$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json url --jq .url)
+          {
+            echo "### Release ${TAG}"
+            echo ""
+            echo "Published to: ${release_url}"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
