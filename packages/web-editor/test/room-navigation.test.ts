@@ -5,6 +5,7 @@ import {
   applyFirstPersonLook,
   applyThirdPersonOrbit,
   computeFlyDestination,
+  resolvePedestalView,
   resolveThirdPersonPivot,
   shortestAngleDelta,
 } from '../src/room-navigation';
@@ -301,5 +302,47 @@ describe('Hybrid 1st/3rd-person navigation: TwoFingerGestureTracker', () => {
     tracker.start({ x: 100, y: 100 }, { x: 110, y: 100 });
     const d = tracker.update({ x: 100, y: 100 }, { x: 100, y: 110 });
     expect(d.twistRad).toBe(0);
+  });
+});
+
+describe('Navigation mode switch: resolvePedestalView', () => {
+  test('retargets orbit center to the scene mesh center while preserving camera position', () => {
+    const view = resolvePedestalView({
+      cameraPos: [0, 2, 6],
+      cameraForward: [0.25, -0.1, -0.96],
+      sceneCenter: [1, 0.5, -2],
+      sceneRadius: 2.5,
+      homeTarget: [0, 0, 0],
+    });
+    expect(view.position).toEqual([0, 2, 6]);
+    expect(view.target).toEqual([1, 0.5, -2]);
+  });
+
+  test('falls back to homeTarget or origin when scene has no geometry', () => {
+    const withHome = resolvePedestalView({
+      cameraPos: [3, 2, 4],
+      cameraForward: [0, 0, -1],
+      homeTarget: [0, 0.75, 0],
+    });
+    expect(withHome.position).toEqual([3, 2, 4]);
+    expect(withHome.target).toEqual([0, 0.75, 0]);
+
+    const empty = resolvePedestalView({
+      cameraPos: [3, 2, 4],
+      cameraForward: [0, 0, -1],
+    });
+    expect(empty.target).toEqual([0, 0, 0]);
+  });
+
+  test('backs camera off slightly along -forward when standing right on the mesh center', () => {
+    const view = resolvePedestalView({
+      cameraPos: [0, 1.5, 0],
+      cameraForward: [0, 0, -1],
+      sceneCenter: [0, 1.5, 0],
+      sceneRadius: 4,
+      minDistance: 0.25,
+    });
+    expect(view.target).toEqual([0, 1.5, 0]);
+    expect(view.position[2]).toBeGreaterThan(1.0);
   });
 });

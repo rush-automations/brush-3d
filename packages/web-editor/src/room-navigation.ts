@@ -31,6 +31,19 @@ export interface ThirdPersonPivotOptions {
   fallbackDistance?: number;
 }
 
+export interface PedestalViewOptions {
+  cameraPos: Vec3;
+  cameraForward: Vec3;
+  /** Bounding sphere center of the visible scene/model. */
+  sceneCenter?: Vec3 | null;
+  /** Bounding sphere radius of the visible scene/model. */
+  sceneRadius?: number;
+  /** Fallback home target when the scene is empty. */
+  homeTarget?: Vec3 | null;
+  /** Minimum allowed distance from the orbit pivot (default: 0.25 m). */
+  minDistance?: number;
+}
+
 export interface ThirdPersonOrbitOptions {
   cameraPos: Vec3;
   cameraForward: Vec3;
@@ -349,6 +362,47 @@ export function shortestAngleDelta(prevAngle: number, nextAngle: number): number
   while (d > Math.PI) d -= 2 * Math.PI;
   while (d <= -Math.PI) d += 2 * Math.PI;
   return d;
+}
+
+/**
+ * Resolves the orbit `{ position, target }` when switching from first-person look to pedestal orbit,
+ * so dragging rotates the entire mesh around its center rather than orbiting around the short
+ * first-person look-ahead target floating in front of the camera.
+ */
+export function resolvePedestalView(opts: PedestalViewOptions): CameraView {
+  const {
+    cameraPos,
+    cameraForward,
+    sceneCenter = null,
+    sceneRadius = 0,
+    homeTarget = null,
+    minDistance = 0.25,
+  } = opts;
+
+  const target: Vec3 =
+    sceneCenter && sceneRadius > 1e-4
+      ? [...sceneCenter]
+      : homeTarget
+        ? [...homeTarget]
+        : [0, 0, 0];
+
+  const offset = sub3(cameraPos, target);
+  const dist = len3(offset);
+  const minOrbitDist = Math.max(minDistance, 0.25);
+
+  if (dist < minOrbitDist) {
+    const fwd = norm3(cameraForward, [0, 0, -1]);
+    const backoff = Math.max(minOrbitDist, sceneRadius > 1e-4 ? Math.min(sceneRadius * 0.5, 1.5) : 1.0);
+    return {
+      position: addScaled3(target, fwd, -backoff),
+      target,
+    };
+  }
+
+  return {
+    position: [...cameraPos],
+    target,
+  };
 }
 
 /**

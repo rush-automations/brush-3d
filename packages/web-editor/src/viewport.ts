@@ -23,6 +23,7 @@ import {
   applyFirstPersonLook,
   applyThirdPersonOrbit,
   computeFlyDestination,
+  resolvePedestalView,
   resolveThirdPersonPivot,
   type NavigationMode,
   type SurfaceHit,
@@ -321,6 +322,7 @@ export class Viewport {
   private fpOrbitPivot: THREE.Vector3 | null = null;
   private fpPendingDx = 0;
   private fpPendingDy = 0;
+  private fpTargetDirty = false;
   private readonly fpLookDistance = 1.5;
   private readonly flyMarker: THREE.Mesh;
   private readonly flyMarkerMaterial: THREE.MeshBasicMaterial;
@@ -544,10 +546,29 @@ export class Viewport {
       this.camera.getWorldDirection(fwd);
       if (fwd.lengthSq() > 1e-6) {
         this.controls.target.copy(this.camera.position).addScaledVector(fwd.normalize(), this.fpLookDistance);
+        this.fpTargetDirty = true;
       }
       this.camera.lookAt(this.controls.target);
     } else {
       this.controls.enabled = true;
+      if (this.fpTargetDirty) {
+        this.fpTargetDirty = false;
+        const fwd = new THREE.Vector3();
+        this.camera.getWorldDirection(fwd);
+        const sphere = this.sceneBoundingSphere();
+        const view = resolvePedestalView({
+          cameraPos: this.camera.position.toArray() as Vec3,
+          cameraForward: fwd.toArray() as Vec3,
+          sceneCenter: sphere ? (sphere.center.toArray() as Vec3) : null,
+          sceneRadius: sphere ? sphere.radius : 0,
+          homeTarget: this.home ? this.home.target : null,
+          minDistance: this.controls.minDistance,
+        });
+        this.cameraAnim = null;
+        this.camera.position.set(...view.position);
+        this.controls.target.set(...view.target);
+        this.camera.lookAt(this.controls.target);
+      }
       this.controls.update();
     }
   }
@@ -648,6 +669,7 @@ export class Viewport {
       lookDistance: this.fpLookDistance,
     });
     this.showFlyMarker(hit);
+    this.fpTargetDirty = this.navigationMode === 'first-person';
     this.flyTo(dest, duration);
     return true;
   }
@@ -709,6 +731,7 @@ export class Viewport {
       this.camera.position.y + next[1] * this.fpLookDistance,
       this.camera.position.z + next[2] * this.fpLookDistance,
     );
+    this.fpTargetDirty = true;
     this.camera.lookAt(this.controls.target);
   }
 
@@ -719,6 +742,7 @@ export class Viewport {
     fwd.normalize();
     this.camera.position.addScaledVector(fwd, amount);
     this.controls.target.copy(this.camera.position).addScaledVector(fwd, this.fpLookDistance);
+    this.fpTargetDirty = true;
     this.camera.lookAt(this.controls.target);
   }
 
@@ -797,6 +821,7 @@ export class Viewport {
       next.position[1] + next.forward[1] * this.fpLookDistance,
       next.position[2] + next.forward[2] * this.fpLookDistance,
     );
+    this.fpTargetDirty = true;
     this.camera.lookAt(this.controls.target);
   }
 
@@ -1134,6 +1159,7 @@ export class Viewport {
     this.camera.position.copy(eye);
     this.camera.up.copy(up);
     this.controls.target.copy(eye).addScaledVector(fwd, 1.5);
+    this.fpTargetDirty = true;
     this.applyPhotoFov(photo);
     this.camera.lookAt(this.controls.target);
     if (this.controls.enabled) this.controls.update();
@@ -1228,6 +1254,7 @@ export class Viewport {
       endPos = new THREE.Vector3(center.x, eyeY, center.z + Math.min(Math.max(radius * 0.9, 2.6), 5.5));
     }
 
+    this.fpTargetDirty = false;
     this.cameraAnim = {
       startPos: this.camera.position.clone(),
       startTarget: this.controls.target.clone(),
@@ -1295,6 +1322,7 @@ export class Viewport {
     this.cameraAnim = null;
     this.fpPendingDx = 0;
     this.fpPendingDy = 0;
+    this.fpTargetDirty = false;
     this.camera.position.set(...view.position);
     this.controls.target.set(...view.target);
     this.camera.lookAt(this.controls.target);
