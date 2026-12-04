@@ -99,9 +99,8 @@ function load(next: Document, label: string) {
 
 // ---- file ----
 
-$<HTMLInputElement>('file').addEventListener('change', async (ev) => {
-  const file = (ev.target as HTMLInputElement).files?.[0];
-  if (!file) return;
+/** Opens a .brush project, PLY, OBJ or GLB; the engine reads the format from the bytes. */
+async function openFile(file: File) {
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const next = Document.open(bytes);
@@ -109,6 +108,24 @@ $<HTMLInputElement>('file').addEventListener('change', async (ev) => {
   } catch (e) {
     status(`Could not open ${file.name}: ${e instanceof Error ? e.message : e}`);
   }
+}
+
+$<HTMLInputElement>('file').addEventListener('change', async (ev) => {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) await openFile(file);
+  input.value = ''; // so picking the same file again still opens it
+});
+
+// Drop a file anywhere on the page to open it.
+window.addEventListener('dragover', (ev) => {
+  if (ev.dataTransfer?.types.includes('Files')) ev.preventDefault();
+});
+window.addEventListener('drop', (ev) => {
+  const file = ev.dataTransfer?.files[0];
+  if (!file) return;
+  ev.preventDefault();
+  void openFile(file);
 });
 
 $('sample').addEventListener('click', () => {
@@ -121,7 +138,8 @@ $('sample').addEventListener('click', () => {
 for (const b of document.querySelectorAll<HTMLButtonElement>('[data-export]')) {
   b.addEventListener('click', () => {
     const format = b.dataset.export!;
-    const bytes = format === 'brush' ? doc.saveProject() : doc.export(format);
+    // Interchange formats get placed objects copied in: other tools don't know about Brush scenes.
+    const bytes = format === 'brush' ? doc.saveProject() : doc.export(format, true);
     const blob = new Blob([bytes as BlobPart], { type: 'application/octet-stream' });
     const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: `mesh.${format}` });
     a.click();

@@ -156,8 +156,9 @@ jobs:
           Type=Application
           Name=Brush Studio
           Comment=Deterministic 3D mesh and splat studio
-          Exec=brush-studio
+          Exec=brush-studio %f
           Categories=Graphics;3DGraphics;
+          MimeType=model/gltf-binary;model/obj;model/x-ply;application/x-brush-project;
           Terminal=false
           EOF
           cp apps/studio/README.md "${stage}/${pkg_name}/README.md"
@@ -293,6 +294,7 @@ jobs:
 
           Copy-Item "apps/studio/target/x86_64-pc-windows-msvc/release/brush-studio.exe" -Destination (Join-Path $pkgDir "brush-studio.exe")
           Copy-Item "apps/studio/README.md" -Destination (Join-Path $pkgDir "README.md")
+          Copy-Item "apps/studio/packaging/windows/register-file-types.ps1" -Destination (Join-Path $pkgDir "register-file-types.ps1")
           Copy-Item "LICENSE-MIT" -Destination (Join-Path $pkgDir "LICENSE-MIT")
           Copy-Item "LICENSE-APACHE" -Destination (Join-Path $pkgDir "LICENSE-APACHE")
 

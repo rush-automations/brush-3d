@@ -1,19 +1,33 @@
 //! Native entry point: one window, software-rendered viewport.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// `brush-studio [FILE]`: opens FILE (.brush, .ply, .obj or .glb) at start. This is what "Open with", a file
+/// association, or dropping a file on the executable passes.
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
+    // macOS used to pass a `-psn_…` process serial number; skip flags.
+    let file = std::env::args_os()
+        .skip(1)
+        .map(std::path::PathBuf::from)
+        .find(|p| !p.to_string_lossy().starts_with('-'));
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Brush Studio")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([640.0, 480.0]),
+            .with_min_inner_size([640.0, 480.0])
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
         "Brush Studio",
         options,
-        Box::new(|cc| Ok(Box::new(brush_studio::StudioApp::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = brush_studio::StudioApp::new(cc);
+            if let Some(path) = file {
+                app.open_path(&path);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 

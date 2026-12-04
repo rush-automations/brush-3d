@@ -3,11 +3,20 @@
 //! One window: an orbit viewport rendered by the deterministic software rasteriser, a tool shelf (primitives, splat
 //! spray/erase, bake), and a journal + measure panel. Every edit is an engine op, so the journal stays replayable
 //! and the hash stays comparable with every other target.
+//!
+//! Files: Open (dialog, drag-and-drop, or a path on the command line) reads a `.brush` project, PLY, OBJ or GLB;
+//! Save writes a `.brush` project and Export writes PLY, OBJ or GLB. See [`files`].
+
+pub mod files;
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use brush_engine::{Actor, Applied, Document};
 use brush_mesh::math::{norm, Vec3};
 use brush_mesh::{Measure, Mesh, Op};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui};
+use files::ExportFormat;
 
 /// The empty document starts as a studio backdrop sphere so spray painting has something to land on.
 const START_RADIUS: f64 = 1.0;
@@ -18,6 +27,9 @@ enum Tool {
     Spray,
     Erase,
 }
+
+/// A file picked in the browser, waiting for the next frame to open it: `(name, bytes)`.
+type Pending = Rc<RefCell<Option<(String, Vec<u8>)>>>;
 
 struct Orbit {
     yaw: f32,
@@ -44,6 +56,35 @@ impl Orbit {
             fov_deg: 60.0,
         }
     }
+
+    fn home() -> Orbit {
+        Orbit {
+            yaw: 0.7,
+            pitch: 0.4,
+            dist: 3.2,
+            target: [0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Frames `mesh` from the current direction, so any model, millimetre part or building, fills the view.
+    fn framing(&self, mesh: &Mesh) -> Orbit {
+        let Some((lo, hi)) = mesh.bounds() else {
+            return Orbit::home();
+        };
+        let center = [0, 1, 2].map(|i| (lo[i] + hi[i]) * 0.5);
+        let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let radius = 0.5 * libm::sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if !radius.is_finite() || !center.iter().all(|c| c.is_finite()) {
+            return Orbit::home();
+        }
+        Orbit {
+            yaw: self.yaw,
+            pitch: self.pitch,
+            // Fit the bounding sphere in the 60 degree field of view, with a little margin.
+            dist: radius.max(1.0e-3) / libm::sinf(30.0_f32.to_radians()) * 1.15,
+            target: center,
+        }
+    }
 }
 
 pub struct StudioApp {
@@ -65,7 +106,13 @@ pub struct StudioApp {
     log: Vec<String>,
     status: String,
     measure: Option<Measure>,
-    save_name: String,
+    /// Base name for saving and exporting, taken from the last file opened or saved.
+    file_name: String,
+    /// Surface plus placed objects, when the document has a scene (opened from a `.brush`); rebuilt on change.
+    flat: Option<Mesh>,
+    /// Window title to set on the next frame.
+    title: Option<String>,
+    pending: Pending,
 }
 
 impl StudioApp {
@@ -92,10 +139,14 @@ impl StudioApp {
             tex_size: (0, 0),
             view_dirty: true,
             log: Vec::new(),
-            status: "Spray with the left mouse button; orbit with the right (or Shift-drag)."
+            status: "Spray with the left mouse button; orbit with the right (or Shift-drag). \
+                     Open or drop a .brush, PLY, OBJ or GLB file to edit it."
                 .into(),
             measure: None,
-            save_name: "studio.ply".into(),
+            file_name: "studio".into(),
+            flat: None,
+            title: None,
+            pending: Pending::default(),
         };
         app.apply_json(serde_json::json!({
             "op": "addSphere",
@@ -105,6 +156,13 @@ impl StudioApp {
             "rings": 24,
         }));
         app
+    }
+
+    /// Something changed the document: redraw, and re-measure and re-flatten when next needed.
+    fn doc_changed(&mut self) {
+        self.view_dirty = true;
+        self.measure = None;
+        self.flat = None;
     }
 
     fn actor() -> Actor {
@@ -128,8 +186,7 @@ impl StudioApp {
             Ok(applied) => {
                 self.log
                     .push(format!("{name} (+{})", applied.outcome.count));
-                self.view_dirty = true;
-                self.measure = None;
+                self.doc_changed();
                 Some(applied)
             }
             Err(e) => {
@@ -285,8 +342,7 @@ impl StudioApp {
                 && self.doc.undo()
             {
                 self.log.push("undo".into());
-                self.view_dirty = true;
-                self.measure = None;
+                self.doc_changed();
             }
             if ui
                 .add_enabled(self.doc.can_redo(), egui::Button::new("Redo"))
@@ -294,32 +350,47 @@ impl StudioApp {
                 && self.doc.redo()
             {
                 self.log.push("redo".into());
-                self.view_dirty = true;
-                self.measure = None;
+                self.doc_changed();
             }
         });
         ui.separator();
         ui.heading("File");
         ui.horizontal(|ui| {
             ui.label("name");
-            ui.add(egui::TextEdit::singleline(&mut self.save_name).desired_width(90.0));
+            ui.add(egui::TextEdit::singleline(&mut self.file_name).desired_width(120.0));
         });
         ui.horizontal(|ui| {
-            if ui.button("Save PLY").clicked() {
-                self.save_ply();
+            if ui
+                .button("Open…")
+                .on_hover_text(
+                    "A .brush project, PLY, OBJ or GLB (Ctrl+O, or drop a file on the window)",
+                )
+                .clicked()
+            {
+                self.open_dialog(ui.ctx());
             }
-            if ui.button("Open PLY").clicked() {
-                self.open_ply();
+            if ui
+                .button("Save project")
+                .on_hover_text("Everything, journal included, as .brush (Ctrl+S)")
+                .clicked()
+            {
+                self.export(ExportFormat::Brush);
             }
         });
-        if ui.button("Reset view").clicked() {
-            self.orbit = Orbit {
-                yaw: 0.7,
-                pitch: 0.4,
-                dist: 3.2,
-                target: [0.0, 0.0, 0.0],
-            };
-            self.view_dirty = true;
+        ui.horizontal(|ui| {
+            ui.label("export");
+            for format in ExportFormat::INTERCHANGE {
+                if ui
+                    .button(format.extension().to_ascii_uppercase())
+                    .on_hover_text(format.label())
+                    .clicked()
+                {
+                    self.export(format);
+                }
+            }
+        });
+        if ui.button("Frame model").clicked() {
+            self.frame_model();
         }
     }
 
@@ -362,7 +433,12 @@ impl StudioApp {
         let view_rect = rect;
 
         if self.view_dirty || self.tex_size != (w, h) {
-            let rgba = brush_render::render(self.doc.mesh(), w, h, &self.orbit.camera());
+            let mesh = if self.doc.scene().is_empty() {
+                self.doc.mesh()
+            } else {
+                self.flat.get_or_insert_with(|| self.doc.flattened())
+            };
+            let rgba = brush_render::render(mesh, w, h, &self.orbit.camera());
             let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
             match &mut self.tex {
                 Some(tex) => tex.set(img, TextureOptions::NEAREST),
@@ -431,7 +507,7 @@ impl StudioApp {
         }
         let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
         if scroll != 0.0 && resp.hovered() {
-            self.orbit.dist = (self.orbit.dist * libm::expf(-scroll * 0.001)).clamp(0.2, 60.0);
+            self.orbit.dist = (self.orbit.dist * libm::expf(-scroll * 0.001)).clamp(1.0e-3, 1.0e6);
             self.view_dirty = true;
         }
         if self.view_dirty {
@@ -439,71 +515,213 @@ impl StudioApp {
         }
     }
 
-    fn save_ply(&mut self) {
-        let bytes = brush_io::write_ply(
-            self.doc.mesh(),
-            brush_io::PlyOptions {
-                geometry_only: false,
-            },
-        );
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let name = if self.save_name.ends_with(".ply") {
-                self.save_name.clone()
-            } else {
-                format!("{}.ply", self.save_name)
-            };
-            if let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() {
-                match std::fs::write(&path, &bytes) {
-                    Ok(()) => {
-                        self.status = format!("saved {} ({} bytes)", path.display(), bytes.len())
-                    }
-                    Err(e) => self.status = format!("save failed: {e}"),
-                }
+    /// Points the camera at the whole model.
+    fn frame_model(&mut self) {
+        let orbit = match &self.flat {
+            Some(flat) => self.orbit.framing(flat),
+            None if self.doc.scene().is_empty() => self.orbit.framing(self.doc.mesh()),
+            None => self.orbit.framing(&self.doc.flattened()),
+        };
+        self.orbit = orbit;
+        self.view_dirty = true;
+    }
+
+    /// Replaces the document with a file's contents: a `.brush` project, PLY, OBJ or GLB. On failure the current
+    /// document is kept and the status bar says why.
+    pub fn open_bytes(&mut self, name: &str, bytes: &[u8]) {
+        let short = short_name(name);
+        match files::open_bytes(short, bytes) {
+            Ok(opened) => {
+                self.doc = opened.doc;
+                // A project brings its journal along; show it the way live edits are shown.
+                self.log = self
+                    .doc
+                    .journal()
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let v = serde_json::to_value(e).unwrap_or_default();
+                        match (v["op"]["op"].as_str(), v["event"].as_str()) {
+                            (Some(op), _) => op.to_string(),
+                            (None, Some(event)) => event.to_string(),
+                            _ => "entry".into(),
+                        }
+                    })
+                    .collect();
+                self.log.push(format!("open {short}"));
+                self.doc_changed();
+                self.file_name = files::file_stem(short).to_string();
+                self.title = Some(format!("{short} — Brush Studio"));
+                self.frame_model();
+                self.status = opened.summary;
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            download(&self.save_name, &bytes);
-            self.status = format!("downloaded {} ({} bytes)", self.save_name, bytes.len());
+            Err(e) => self.status = format!("open failed: {e}"),
         }
     }
 
-    fn open_ply(&mut self) {
+    /// Opens a file from disk: a command-line argument, a dialog pick or a dropped file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_path(&mut self, path: &std::path::Path) {
+        match std::fs::read(path) {
+            Ok(bytes) => self.open_bytes(&path.display().to_string(), &bytes),
+            Err(e) => self.status = format!("open failed: {}: {e}", path.display()),
+        }
+    }
+
+    fn open_dialog(&mut self, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("PLY", &["ply"])
-            .pick_file()
         {
-            match std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|b| {
-                    brush_io::read_ply(&b)
-                        .map(|(m, _)| m)
-                        .map_err(|e| e.to_string())
-                }) {
-                Ok(mesh) => {
-                    self.doc = Document::new(mesh);
-                    self.log.clear();
-                    self.view_dirty = true;
-                    self.measure = None;
-                    self.status = format!("opened {}", path.display());
-                }
-                Err(e) => self.status = format!("open failed: {e}"),
+            let _ = ctx;
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("All supported", files::OPEN_EXTENSIONS)
+                .add_filter("Brush project", &["brush"])
+                .add_filter("PLY", &["ply"])
+                .add_filter("glTF binary", &["glb"])
+                .add_filter("Wavefront OBJ", &["obj"])
+                .pick_file()
+            {
+                self.open_path(&path);
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.status =
-                "open is a desktop feature; the web build starts from the backdrop sphere".into();
+            // The browser picker is asynchronous: the pick lands in `pending` and the next frame opens it.
+            let pending = self.pending.clone();
+            let ctx = ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .add_filter("Brush, PLY, OBJ, GLB", files::OPEN_EXTENSIONS)
+                    .pick_file()
+                    .await
+                else {
+                    return;
+                };
+                let bytes = file.read().await;
+                *pending.borrow_mut() = Some((file.file_name(), bytes));
+                ctx.request_repaint();
+            });
         }
     }
+
+    /// Writes the document as `format`: a native save dialog on desktop, a download on the web.
+    fn export(&mut self, format: ExportFormat) {
+        let bytes = files::export_bytes(&self.doc, format);
+        let name = files::file_name_for(&self.file_name, format);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&name)
+            .add_filter(format.label(), &[format.extension()])
+            .save_file()
+        {
+            match std::fs::write(&path, &bytes) {
+                Ok(()) => {
+                    if format == ExportFormat::Brush {
+                        self.doc.mark_saved();
+                    }
+                    let saved = path.display().to_string();
+                    self.file_name = files::file_stem(short_name(&saved)).to_string();
+                    self.status = format!("saved {saved} ({} bytes)", bytes.len());
+                }
+                Err(e) => self.status = format!("save failed: {e}"),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            download(&name, &bytes);
+            if format == ExportFormat::Brush {
+                self.doc.mark_saved();
+            }
+            self.status = format!("downloaded {name} ({} bytes)", bytes.len());
+        }
+    }
+
+    /// Opens whatever was dropped on the window, or picked in the browser, since the last frame.
+    fn take_incoming(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(file) = dropped
+            .iter()
+            .find(|f| files::is_supported_name(&dropped_name(f)))
+            .or(dropped.first())
+        {
+            let name = dropped_name(file);
+            if let Some(bytes) = &file.bytes {
+                self.open_bytes(&name, bytes);
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(path) = &file.path {
+                    self.open_path(path);
+                }
+            }
+        }
+        let picked = self.pending.borrow_mut().take();
+        if let Some((name, bytes)) = picked {
+            self.open_bytes(&name, &bytes);
+        }
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("File", |ui| {
+            if ui.button("Open…    Ctrl+O").clicked() {
+                ui.close_menu();
+                self.open_dialog(ui.ctx());
+            }
+            if ui.button("Save project…    Ctrl+S").clicked() {
+                ui.close_menu();
+                self.export(ExportFormat::Brush);
+            }
+            ui.menu_button("Export", |ui| {
+                for format in ExportFormat::INTERCHANGE {
+                    if ui.button(format.label()).clicked() {
+                        ui.close_menu();
+                        self.export(format);
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button("Frame model").clicked() {
+                ui.close_menu();
+                self.frame_model();
+            }
+        });
+    }
+}
+
+fn short_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn dropped_name(file: &egui::DroppedFile) -> String {
+    if !file.name.is_empty() {
+        return file.name.clone();
+    }
+    file.path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
 }
 
 impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.take_incoming(ctx);
+        let (open, save) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
+            )
+        });
+        if open {
+            self.open_dialog(ctx);
+        }
+        if save {
+            self.export(ExportFormat::Brush);
+        }
+        if let Some(title) = self.title.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
         egui::TopBottomPanel::top("bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            egui::menu::bar(ui, |ui| {
+                self.file_menu(ui);
+                ui.separator();
                 ui.strong("Brush Studio");
                 ui.separator();
                 ui.label(&self.status);
@@ -516,6 +734,22 @@ impl eframe::App for StudioApp {
             .default_width(230.0)
             .show(ctx, |ui| self.side_panel(ui));
         egui::CentralPanel::default().show(ctx, |ui| self.viewport(ui));
+
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop-overlay"),
+            ));
+            let screen = ctx.screen_rect();
+            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop to open  (.brush, PLY, OBJ, GLB)",
+                egui::FontId::proportional(22.0),
+                Color32::WHITE,
+            );
+        }
     }
 }
 
@@ -523,11 +757,6 @@ impl eframe::App for StudioApp {
 #[cfg(target_arch = "wasm32")]
 fn download(name: &str, bytes: &[u8]) {
     use eframe::wasm_bindgen::JsCast;
-    let name = if name.ends_with(".ply") {
-        name.to_string()
-    } else {
-        format!("{name}.ply")
-    };
     let Some(window) = eframe::web_sys::window() else {
         return;
     };
@@ -545,7 +774,7 @@ fn download(name: &str, bytes: &[u8]) {
     if let Ok(a) = document.create_element("a") {
         let a: web_sys::HtmlAnchorElement = a.unchecked_into();
         a.set_href(&url);
-        a.set_download(&name);
+        a.set_download(name);
         a.click();
         let _ = web_sys::Url::revoke_object_url(&url);
     }

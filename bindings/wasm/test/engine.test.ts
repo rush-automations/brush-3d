@@ -39,6 +39,19 @@ test('buffers, picking, export and the journal', () => {
   expect(doc.journal().trim().split('\n')).toHaveLength(1);
 });
 
+test('every export format reopens through Document.open (what the editors\' Open and drop use)', () => {
+  const doc = new Document();
+  doc.apply({ op: 'addBox', box: { center: [0, 0.5, 0], size: [1, 1, 1] } }, undefined);
+  const { vertices, faces } = doc.state();
+  for (const format of ['ply', 'glb', 'obj', 'brush']) {
+    const again = Document.open(doc.export(format));
+    expect(again.state().faces).toBe(faces);
+    if (format !== 'obj') expect(again.state().vertices).toBe(vertices); // OBJ may split vertices
+    again.free();
+  }
+  doc.free();
+});
+
 test('a live stroke is one undo step and matches the whole stroke', () => {
   const make = () => {
     const d = new Document();

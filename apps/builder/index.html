@@ -12,10 +12,15 @@
       <p class="muted" id="version"></p>
 
       <section>
-        <h2>Project (.brush)</h2>
+        <h2>Project</h2>
         <div class="row">
-          <label class="button">Open .brush / PLY<input type="file" id="file" accept=".brush,.ply,.obj" hidden /></label>
+          <label class="button" title="A .brush project, PLY, OBJ or GLB; or drop one on the page">Open .brush / PLY / OBJ / GLB<input type="file" id="file" accept=".brush,.ply,.obj,.glb" hidden /></label>
           <button id="saveBrush">Save .brush</button>
+        </div>
+        <div class="row">
+          <button data-export="ply" title="Export PLY">PLY</button>
+          <button data-export="glb" title="Export glTF binary">GLB</button>
+          <button data-export="obj" title="Export Wavefront OBJ">OBJ</button>
         </div>
         <div class="row">
           <button id="starter">Starter cabin</button>

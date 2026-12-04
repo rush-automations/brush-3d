@@ -330,9 +330,39 @@ $('saveBrush').addEventListener('click', () => {
   status(`Saved project.brush (${bytes.byteLength.toLocaleString()} bytes)`);
 });
 
+// Interchange exports carry placed objects copied in, since other tools don't know about Brush scenes.
+for (const b of document.querySelectorAll<HTMLButtonElement>('[data-export]')) {
+  b.addEventListener('click', () => {
+    const format = b.dataset.export!;
+    const bytes = session.getDocument().export(format, true);
+    const blob = new Blob([bytes as BlobPart], { type: 'application/octet-stream' });
+    const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: `project.${format}` });
+    a.click();
+    URL.revokeObjectURL(a.href);
+    status(`Exported project.${format} (${bytes.byteLength.toLocaleString()} bytes)`);
+  });
+}
+
 $<HTMLInputElement>('file').addEventListener('change', async (ev) => {
-  const file = (ev.target as HTMLInputElement).files?.[0];
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = ''; // so picking the same file again still opens it
+  if (file) await openFile(file);
+});
+
+// Drop a file anywhere on the page to open it.
+window.addEventListener('dragover', (ev) => {
+  if (ev.dataTransfer?.types.includes('Files')) ev.preventDefault();
+});
+window.addEventListener('drop', (ev) => {
+  const file = ev.dataTransfer?.files[0];
   if (!file) return;
+  ev.preventDefault();
+  void openFile(file);
+});
+
+/** Opens a .brush project, PLY, OBJ or GLB; the engine reads the format from the bytes. */
+async function openFile(file: File) {
   try {
     const next = Document.open(new Uint8Array(await file.arrayBuffer()));
     session.getDocument().free();
@@ -345,7 +375,7 @@ $<HTMLInputElement>('file').addEventListener('change', async (ev) => {
   } catch (err) {
     status(`Could not open ${file.name}: ${err instanceof Error ? err.message : err}`);
   }
-});
+}
 
 function loadStarterCabin() {
   const next = new Document();
