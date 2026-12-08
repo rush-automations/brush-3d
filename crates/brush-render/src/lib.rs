@@ -1,8 +1,22 @@
 //! # brush-render
 //!
-//! The camera model shared by every view of a mesh, and a software rasteriser: flat shading from a headlight plus a
-//! fixed key light, z-buffered, vertex colours, near-plane clipping so huge triangles behind the eye are cut rather
-//! than dropped. It is deterministic, so a server rendering a view for an AI model sees exactly what a client does.
+//! Deterministic rendering for the Brush engine:
+//! - [`render`]: fast flat-shaded software rasteriser + screen-space Gaussian splats.
+//! - [`render_pbr_fast`]: deferred interactive PBR renderer with physical sky, ground plane, and 1-ray shadows.
+//! - [`ProgressiveTracer`] / [`render_with`]: progressive deterministic BVH path tracer with À-Trous denoising
+//!   and non-destructive AgX / PBR Neutral photographic finishing.
+
+pub mod ambience;
+pub mod material;
+pub mod pathtrace;
+pub mod post;
+
+pub use ambience::{Ambience, AmbiencePreset, FogSettings, GroundKind};
+pub use material::{Material, MaterialPreset, Weathering};
+pub use pathtrace::{
+    render_pbr_fast, render_with, ProgressiveTracer, RenderMode, RenderSettings, SceneAccel,
+};
+pub use post::{denoise_atrous, finish_frame, PostFx, ToneMapper};
 
 use brush_mesh::math::{cross, dot, norm, sub, tan, Vec3};
 use brush_mesh::Mesh;
@@ -434,5 +448,115 @@ mod tests {
             },
         );
         assert!(down[(32 * 64 + 32) * 4] < 200);
+    }
+
+    fn sample_box() -> Mesh {
+        let mut m = Mesh::default();
+        let o: Op = serde_json::from_str(
+            r#"{"op":"addBox","box":{"center":[0,1,0],"size":[1.6,2.0,1.6]},"color":[210,120,85]}"#,
+        )
+        .unwrap();
+        o.apply(&mut m, Context::default()).unwrap();
+        m
+    }
+
+    #[test]
+    fn pbr_fast_and_pathtrace_render_sky_ground_and_lit_mesh() {
+        let m = sample_box();
+        let cam = Camera {
+            eye: [3.2, 2.4, 4.2],
+            target: [0.0, 0.9, 0.0],
+            fov_deg: 55.0,
+        };
+        let mut settings = RenderSettings {
+            ambience: Ambience::from_preset(AmbiencePreset::Daylight),
+            samples: 4,
+            ..RenderSettings::default()
+        };
+        settings.mode = RenderMode::PbrFast;
+        let pbr = render_with(&m, 64, 48, &cam, &settings);
+        assert_eq!(pbr.len(), 64 * 48 * 4);
+        // Top sky pixel vs bottom ground pixel vs center box pixel should not all match.
+        let top = &pbr[32 * 4..32 * 4 + 3];
+        let bot = &pbr[(46 * 64 + 32) * 4..(46 * 64 + 32) * 4 + 3];
+        let mid = &pbr[(24 * 64 + 32) * 4..(24 * 64 + 32) * 4 + 3];
+        assert_ne!(top, bot);
+        assert_ne!(top, mid);
+
+        settings.mode = RenderMode::PathTrace;
+        let pt_a = render_with(&m, 64, 48, &cam, &settings);
+        let pt_b = render_with(&m, 64, 48, &cam, &settings);
+        assert_eq!(pt_a, pt_b, "path tracer must be bit-deterministic");
+    }
+
+    #[test]
+    fn progressive_tracer_updates_post_without_resetting_samples() {
+        let m = sample_box();
+        let accel = SceneAccel::build(&m);
+        let cam = Camera {
+            eye: [2.5, 2.0, 3.5],
+            target: [0.0, 1.0, 0.0],
+            fov_deg: 55.0,
+        };
+        let settings = RenderSettings::default();
+        let mut tracer = ProgressiveTracer::new(32, 32, cam, settings);
+        tracer.step(&m, &accel, 3);
+        assert_eq!(tracer.samples(), 3);
+        let img1 = tracer.resolve(&settings.post);
+
+        let mut warm_post = settings.post;
+        warm_post.exposure_ev = 1.4;
+        warm_post.tone_mapper = ToneMapper::PbrNeutral;
+        let mut updated = settings;
+        updated.post = warm_post;
+        tracer.update_settings(updated);
+        assert_eq!(tracer.samples(), 3, "post-only update must keep samples");
+        let img2 = tracer.resolve(&warm_post);
+        assert_ne!(img1, img2);
+    }
+
+    #[test]
+    fn presets_glass_and_denoiser_stay_finite() {
+        let mut m = Mesh::default();
+        let o: Op = serde_json::from_str(
+            r#"{"op":"addSphere","center":[0,1,0],"radii":[0.8,0.8,0.8],"segments":16,"rings":10}"#,
+        )
+        .unwrap();
+        o.apply(&mut m, Context::default()).unwrap();
+        let cam = Camera {
+            eye: [0.0, 1.3, 3.4],
+            target: [0.0, 1.0, 0.0],
+            fov_deg: 50.0,
+        };
+        for &amb in AmbiencePreset::ALL {
+            let settings = RenderSettings {
+                mode: RenderMode::PathTrace,
+                ambience: Ambience::from_preset(amb),
+                material: if amb == AmbiencePreset::Night {
+                    MaterialPreset::ClearGlass.material()
+                } else {
+                    MaterialPreset::Ceramic.material()
+                },
+                weathering: Weathering {
+                    micro_roughness: 0.2,
+                    wetness: 0.4,
+                    crevice_ao: 0.0,
+                },
+                samples: 2,
+                max_bounces: 3,
+                ..RenderSettings::default()
+            };
+            let px = render_with(&m, 24, 24, &cam, &settings);
+            assert_eq!(px.len(), 24 * 24 * 4);
+            assert!(px.chunks_exact(4).all(|c| c[3] == 255));
+        }
+
+        let rad = vec![[0.5, 0.4, 0.3]; 16];
+        let alb = vec![[0.5, 0.5, 0.5]; 16];
+        let nrm = vec![[0.0, 1.0, 0.0]; 16];
+        let dep = vec![2.0; 16];
+        let den = denoise_atrous(&rad, &alb, &nrm, &dep, 4, 4, 2);
+        assert_eq!(den.len(), 16);
+        assert!(den.iter().all(|c| c.iter().all(|v| v.is_finite())));
     }
 }

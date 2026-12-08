@@ -87,6 +87,8 @@ name = "brush-render"
 version = "0.1.0"
 dependencies = [
  "brush-mesh",
+ "libm",
+ "rustc-hash",
  "schemars",
  "serde",
  "serde_json",

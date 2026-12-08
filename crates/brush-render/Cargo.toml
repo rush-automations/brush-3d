@@ -1,6 +1,6 @@
 [package]
 name = "brush-render"
-description = "Rendering for the Brush engine. Today: the deterministic CPU rasteriser used headless and as a fallback; the wgpu viewport lands here next."
+description = "Rendering for the Brush engine: deterministic classic rasteriser, interactive PBR renderer, and progressive BVH path tracer."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ repository.workspace = true
 
 [dependencies]
 brush-mesh.workspace = true
+libm.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 schemars.workspace = true
 

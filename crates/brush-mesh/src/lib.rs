@@ -31,7 +31,7 @@ pub mod simplify;
 pub mod splat;
 pub mod topo;
 
-pub use bvh::{Bvh, Hit};
+pub use bvh::{Bvh, BvhNode, Hit};
 pub use csg::{BooleanKind, SolidPrimitive};
 pub use islands::{Island, TangledCluster, TopologyKind, TopologyRemap};
 pub use mesh::{Attribute, Mesh, MeshError, ScalarKind};

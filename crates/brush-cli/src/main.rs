@@ -2,7 +2,10 @@
 //! agents can drive it.
 
 use brush_engine::io::{self, Format};
-use brush_engine::render::{render, Camera};
+use brush_engine::render::{
+    render, render_with, Ambience, AmbiencePreset, Camera, GroundKind, MaterialPreset, PostFx,
+    RenderMode, RenderSettings, ToneMapper, Weathering,
+};
 use brush_engine::{Actor, ActorKind, Document, Journal, Mesh, Op, Scene};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -96,6 +99,52 @@ enum Cmd {
         scene: Option<PathBuf>,
         #[arg(long)]
         objects: Option<PathBuf>,
+        /// Rendering backend: classic, pbr, or pathtrace.
+        #[arg(long, default_value = "classic")]
+        mode: String,
+        /// Lighting and sky preset: studio, daylight, golden, overcast, dusk, or night.
+        #[arg(long, default_value = "studio")]
+        ambience: String,
+        /// Material preset: vertex, clay, plaster, concrete, ceramic, glossy, aluminum, chrome, gold, copper, glass, frosted, velvet, rubber, or glow.
+        #[arg(long, default_value = "vertex")]
+        material: String,
+        /// Ground plane override: studio, tiles, concrete, shadow, or none.
+        #[arg(long)]
+        ground: Option<String>,
+        /// Samples per pixel for pathtrace mode.
+        #[arg(long, default_value_t = 32)]
+        samples: u32,
+        /// Maximum bounce depth for pathtrace mode.
+        #[arg(long, default_value_t = 4)]
+        bounces: u32,
+        /// Disable the edge-preserving denoiser in pathtrace mode.
+        #[arg(long)]
+        no_denoise: bool,
+        #[arg(long)]
+        sun_elevation: Option<f32>,
+        #[arg(long)]
+        sun_azimuth: Option<f32>,
+        #[arg(long)]
+        fog: Option<f32>,
+        #[arg(long, default_value_t = 0.0)]
+        wetness: f32,
+        /// Tone mapper: agx, neutral, aces, or standard.
+        #[arg(long, default_value = "agx")]
+        tone: String,
+        #[arg(long, default_value_t = 0.0)]
+        exposure: f32,
+        #[arg(long, default_value_t = 0.0)]
+        shadows: f32,
+        #[arg(long, default_value_t = 0.0)]
+        highlights: f32,
+        #[arg(long, default_value_t = 0.12)]
+        bloom: f32,
+        #[arg(long, default_value_t = 6500.0)]
+        temp: f32,
+        #[arg(long, default_value_t = 0.0)]
+        aperture: f32,
+        #[arg(long, default_value_t = 0.0)]
+        focus: f32,
     },
     /// Print a JSON Schema: `ops` (the operation contract) or `journal`.
     Schema {
@@ -326,7 +375,53 @@ fn run(cli: Cli) -> Res<Value> {
             height,
             scene,
             objects,
+            mode,
+            ambience,
+            material,
+            ground,
+            samples,
+            bounces,
+            no_denoise,
+            sun_elevation,
+            sun_azimuth,
+            fog,
+            wetness,
+            tone,
+            exposure,
+            shadows,
+            highlights,
+            bloom,
+            temp,
+            aperture,
+            focus,
         } => {
+            let render_mode = RenderMode::from_name(&mode).ok_or_else(|| {
+                format!("unknown render mode {mode:?}; use classic, pbr, or pathtrace")
+            })?;
+            let amb_preset = AmbiencePreset::from_name(&ambience).ok_or_else(|| {
+                format!("unknown ambience {ambience:?}; use studio, daylight, golden, overcast, dusk, or night")
+            })?;
+            let mat_preset = MaterialPreset::from_name(&material)
+                .ok_or_else(|| format!("unknown material preset {material:?}"))?;
+            let tone_mapper = ToneMapper::from_name(&tone).ok_or_else(|| {
+                format!("unknown tone mapper {tone:?}; use agx, neutral, aces, or standard")
+            })?;
+            let mut amb = Ambience::from_preset(amb_preset);
+            if let Some(g) = ground {
+                amb.ground = GroundKind::from_name(&g).ok_or_else(|| {
+                    format!("unknown ground {g:?}; use studio, tiles, concrete, shadow, or none")
+                })?;
+            }
+            if let Some(elev) = sun_elevation {
+                amb.sun_elevation_deg = elev;
+            }
+            if let Some(az) = sun_azimuth {
+                amb.sun_azimuth_deg = az;
+            }
+            if let Some(f) = fog {
+                amb.fog.density = f.clamp(0.0, 1.0);
+            }
+
             let doc = open_document(&input, scene.as_deref(), objects.as_deref())?;
             let missing = doc.missing_objects();
             if !missing.is_empty() {
@@ -353,7 +448,35 @@ fn run(cli: Cli) -> Res<Value> {
                 target,
                 fov_deg: fov,
             };
-            let px = render(&m, width, height, &cam);
+            let px = if render_mode == RenderMode::Classic {
+                render(&m, width, height, &cam)
+            } else {
+                let settings = RenderSettings {
+                    mode: render_mode,
+                    ambience: amb,
+                    material: mat_preset.material(),
+                    weathering: Weathering {
+                        wetness: wetness.clamp(0.0, 1.0),
+                        ..Weathering::default()
+                    },
+                    post: PostFx {
+                        tone_mapper,
+                        exposure_ev: exposure,
+                        shadows: shadows.clamp(0.0, 1.0),
+                        highlights: highlights.clamp(0.0, 1.0),
+                        bloom: bloom.clamp(0.0, 1.0),
+                        temperature_k: temp,
+                        denoise: !no_denoise,
+                        ..PostFx::default()
+                    },
+                    samples: samples.max(1),
+                    max_bounces: bounces.clamp(1, 16),
+                    aperture: aperture.max(0.0),
+                    focus_distance: focus.max(0.0),
+                    seed: 1,
+                };
+                render_with(&m, width, height, &cam, &settings)
+            };
             let file =
                 std::fs::File::create(&output).map_err(|e| format!("{}: {e}", output.display()))?;
             let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
@@ -362,7 +485,19 @@ fn run(cli: Cli) -> Res<Value> {
             enc.write_header()
                 .and_then(|mut w| w.write_image_data(&px))
                 .map_err(|e| e.to_string())?;
-            Ok(json!({"camera": cam, "width": width, "height": height}))
+            if render_mode == RenderMode::Classic {
+                Ok(json!({"camera": cam, "width": width, "height": height}))
+            } else {
+                Ok(json!({
+                    "camera": cam,
+                    "width": width,
+                    "height": height,
+                    "mode": render_mode.cli_name(),
+                    "ambience": amb_preset.cli_name(),
+                    "material": mat_preset.cli_name(),
+                    "samples": samples.max(1),
+                }))
+            }
         }
         Cmd::Schema { which } => match which.as_str() {
             "ops" => Ok(brush_engine::mesh::ops_schema()),

@@ -11,6 +11,16 @@ fn main() -> eframe::Result<()> {
         .map(std::path::PathBuf::from)
         .find(|p| !p.to_string_lossy().starts_with('-'));
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(
+                eframe::egui_wgpu::WgpuSetupCreateNew {
+                    power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        },
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Brush Studio")
             .with_inner_size([1280.0, 800.0])

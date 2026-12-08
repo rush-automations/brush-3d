@@ -8,20 +8,20 @@ use serde::{Deserialize, Serialize};
 
 const LEAF: usize = 4;
 
-#[derive(Clone, Copy, Debug)]
-struct Node {
-    lo: Vec3,
-    hi: Vec3,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BvhNode {
+    pub lo: Vec3,
+    pub hi: Vec3,
     /// Leaf: first index into `faces`. Inner: index of the left child (the right one follows its subtree).
-    start: u32,
+    pub start: u32,
     /// Leaf: face count. Inner: 0, and `right` is the right child.
-    count: u32,
-    right: u32,
+    pub count: u32,
+    pub right: u32,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Bvh {
-    nodes: Vec<Node>,
+    nodes: Vec<BvhNode>,
     faces: Vec<u32>,
 }
 
@@ -91,7 +91,7 @@ impl Bvh {
                 chi[k] = chi[k].max(c[k]);
             }
         }
-        self.nodes.push(Node {
+        self.nodes.push(BvhNode {
             lo,
             hi,
             start: start as u32,
@@ -181,6 +181,16 @@ impl Bvh {
             }
         }
         best
+    }
+
+    /// Flat node array for GPU or external traversal.
+    pub fn nodes(&self) -> &[BvhNode] {
+        &self.nodes
+    }
+
+    /// Reordered face indices referenced by leaf nodes.
+    pub fn faces(&self) -> &[u32] {
+        &self.faces
     }
 }
 
