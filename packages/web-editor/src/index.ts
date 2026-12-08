@@ -56,12 +56,32 @@ export {
   resolveRenderTierConfig,
   stepDownTier,
   type GpuCapabilities,
+  type GroundStyle,
   type LightingPreset,
+  type MaterialFinish,
   type RenderQualitySetting,
   type RenderStatus,
   type RenderTier,
   type RenderTierConfig,
+  type ToneMappingMode,
 } from './gpu-profile';
+export {
+  AMBIENCE_PRESETS,
+  MATERIAL_FINISHES,
+  kelvinWarmthRgb,
+  resolveAmbienceSpec,
+  resolveMaterialFinishSpec,
+  type AmbienceSpec,
+  type MaterialFinishSpec,
+} from './look-presets';
+export {
+  buildPresetEnvironment,
+  createGroundStage,
+  createSkyDome,
+  kelvinWarmthColor,
+  type GroundStageRig,
+  type SkyDomeRig,
+} from './atmosphere';
 export {
   SelectController,
   planeAngle,

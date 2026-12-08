@@ -3,7 +3,16 @@
 // an optional architectural floor grid, wireframe overlay, and room-plan drawing preview.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import {
+  buildPresetEnvironment,
+  createGroundStage,
+  createSkyDome,
+  kelvinWarmthColor,
+  resolveAmbienceSpec,
+  resolveMaterialFinishSpec,
+  type GroundStageRig,
+  type SkyDomeRig,
+} from './atmosphere';
 import {
   FrameBudgetMonitor,
   classifyGpuTier,
@@ -12,10 +21,13 @@ import {
   resolveRenderTierConfig,
   stepDownTier,
   type GpuCapabilities,
+  type GroundStyle,
   type LightingPreset,
+  type MaterialFinish,
   type RenderQualitySetting,
   type RenderStatus,
   type RenderTier,
+  type ToneMappingMode,
 } from './gpu-profile';
 import {
   DoubleTapDetector,
@@ -213,11 +225,14 @@ export class Viewport {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(48, 1, 0.02, 400);
-  private readonly surface = new THREE.MeshStandardMaterial({
+  private readonly surface = new THREE.MeshPhysicalMaterial({
     vertexColors: true,
     side: THREE.DoubleSide,
-    roughness: 0.72,
+    roughness: 0.58,
     metalness: 0.05,
+    clearcoat: 0.08,
+    clearcoatRoughness: 0.25,
+    ior: 1.5,
     polygonOffset: true,
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
@@ -240,6 +255,11 @@ export class Viewport {
   private activeTier: RenderTier;
   private autoDegraded = false;
   private lightingPreset: LightingPreset = 'studio';
+  private materialFinish: MaterialFinish = 'original';
+  private groundStyle: GroundStyle = 'shadow-catcher';
+  private toneMappingMode: ToneMappingMode = 'agx';
+  private fogDensity = 0;
+  private warmth = 0;
   private brightness = 1;
   private baseLightingEnabled = true;
   private renderStatusListener: ((status: RenderStatus) => void) | null = null;
@@ -250,7 +270,7 @@ export class Viewport {
   private readonly fillLight: THREE.DirectionalLight;
   private readonly rimLight: THREE.DirectionalLight;
   private keyLightDir = new THREE.Vector3(0.55, 0.92, 0.45).normalize();
-  private envRenderTarget: THREE.WebGLRenderTarget | null = null;
+  private readonly envCache = new Map<LightingPreset, THREE.WebGLRenderTarget>();
   private readonly customLights = new Map<string, {
     spec: SceneLightSpec;
     light: THREE.PointLight | THREE.SpotLight | THREE.DirectionalLight;
@@ -259,8 +279,8 @@ export class Viewport {
   }>();
   private nextLightNumber = 1;
   private showLightMarkers = false;
-  private readonly shadowCatcherMaterial = new THREE.ShadowMaterial({ opacity: 0.15, depthWrite: false });
-  private readonly shadowCatcher: THREE.Mesh;
+  private readonly skyDome: SkyDomeRig;
+  private readonly groundStage: GroundStageRig;
   private readonly cursor: THREE.Mesh;
   private readonly resizer: ResizeObserver;
   private home: CameraView | null = null;
@@ -338,7 +358,7 @@ export class Viewport {
     // keeping the browser's drawing buffer alive on every animation frame.
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: false });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMapping = THREE.AgXToneMapping;
     this.gpuCaps = probeGpuCapabilities(this.renderer.getContext());
     this.detectedTier = classifyGpuTier(this.gpuCaps);
     this.activeTier = this.detectedTier;
@@ -363,13 +383,11 @@ export class Viewport {
     this.rimLight.position.set(0, 4, -9);
     this.scene.add(this.rimLight);
 
-    const catcherGeo = new THREE.PlaneGeometry(1, 1);
-    catcherGeo.rotateX(-Math.PI / 2);
-    this.shadowCatcher = new THREE.Mesh(catcherGeo, this.shadowCatcherMaterial);
-    this.shadowCatcher.receiveShadow = true;
-    this.shadowCatcher.visible = false;
-    this.shadowCatcher.renderOrder = 0;
-    this.scene.add(this.shadowCatcher);
+    this.skyDome = createSkyDome();
+    this.scene.add(this.skyDome.mesh);
+    this.groundStage = createGroundStage();
+    this.scene.add(this.groundStage.shadowCatcher);
+    this.scene.add(this.groundStage.stageMesh);
     this.instanceCadEdges.renderOrder = 2;
     this.scene.add(this.instanceCadEdges);
     this.applyRenderTier(this.activeTier);
@@ -476,6 +494,8 @@ export class Viewport {
       if (this.controls.enabled) {
         this.controls.update();
       }
+      this.skyDome.mesh.position.copy(this.camera.position);
+      this.skyDome.mesh.visible = this.baseLightingEnabled && !this.activePhoto;
       this.renderer.render(this.scene, this.camera);
     });
   }
@@ -1357,13 +1377,18 @@ export class Viewport {
     }
   }
 
-  /** Returns the current on-device GPU capabilities, active render tier, lighting preset, and CAD edge state. */
+  /** Returns the current on-device GPU capabilities, active render tier, lighting preset, and look state. */
   getRenderStatus(): RenderStatus {
     return {
       setting: this.qualitySetting,
       detectedTier: this.detectedTier,
       activeTier: this.activeTier,
       lightingPreset: this.lightingPreset,
+      materialFinish: this.materialFinish,
+      groundStyle: this.groundStyle,
+      toneMapping: this.toneMappingMode,
+      fogDensity: this.fogDensity,
+      warmth: this.warmth,
       brightness: this.brightness,
       baseLightingEnabled: this.baseLightingEnabled,
       cadEdges: this.cadEdgesEnabled,
@@ -1389,10 +1414,59 @@ export class Viewport {
     return this.emitRenderStatus();
   }
 
-  /** Switches the real-time on-device lighting environment (`'studio'`, `'daylight'`, `'warm-interior'`, `'clay-cad'`). */
+  /** Switches the real-time on-device lighting environment. */
   setLightingPreset(preset: LightingPreset): RenderStatus {
     this.lightingPreset = preset;
+    this.applyRenderTier(this.activeTier);
     this.applyLightingRig(preset);
+    return this.emitRenderStatus();
+  }
+
+  /** Sets the physical surface finish (`'original'`, `'matte'`, `'ceramic'`, `'satin-metal'`, `'glass'`). */
+  setMaterialFinish(finish: MaterialFinish): RenderStatus {
+    this.materialFinish = finish;
+    this.applyLightingRig(this.lightingPreset);
+    return this.emitRenderStatus();
+  }
+
+  /** Sets the procedural ground stage (`'shadow-catcher'`, `'studio-sweep'`, `'tiles'`, `'concrete'`, `'none'`). */
+  setGroundStyle(style: GroundStyle): RenderStatus {
+    this.groundStyle = style;
+    this.updateShadowRig();
+    return this.emitRenderStatus();
+  }
+
+  /** Sets the display tone mapper (`'agx'`, `'neutral'`, `'aces'`, `'standard'`). */
+  setToneMapping(mode: ToneMappingMode): RenderStatus {
+    this.toneMappingMode = mode;
+    switch (mode) {
+      case 'agx':
+        this.renderer.toneMapping = THREE.AgXToneMapping;
+        break;
+      case 'neutral':
+        this.renderer.toneMapping = THREE.NeutralToneMapping;
+        break;
+      case 'aces':
+        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        break;
+      case 'standard':
+        this.renderer.toneMapping = THREE.NoToneMapping;
+        break;
+    }
+    return this.emitRenderStatus();
+  }
+
+  /** Sets atmospheric height/distance fog density (`0..1`). */
+  setFogDensity(density: number): RenderStatus {
+    this.fogDensity = Math.max(0, Math.min(1, Number.isFinite(density) ? density : 0));
+    this.applyLightingRig(this.lightingPreset);
+    return this.emitRenderStatus();
+  }
+
+  /** Shifts lighting warmth (`-1` cool .. `+1` warm). */
+  setWarmth(warmth: number): RenderStatus {
+    this.warmth = Math.max(-1, Math.min(1, Number.isFinite(warmth) ? warmth : 0));
+    this.applyLightingRig(this.lightingPreset);
     return this.emitRenderStatus();
   }
 
@@ -1575,95 +1649,77 @@ export class Viewport {
       this.keyLight.shadow.map = null;
     }
 
+    const spec = resolveAmbienceSpec(this.lightingPreset);
+    const fin = resolveMaterialFinishSpec(this.materialFinish);
     if (cfg.ibl && this.baseLightingEnabled) {
-      if (!this.envRenderTarget) {
-        const pmrem = new THREE.PMREMGenerator(this.renderer);
-        const envScene = new RoomEnvironment();
-        this.envRenderTarget = pmrem.fromScene(envScene, 0.04);
-        envScene.dispose();
-        pmrem.dispose();
+      let rt = this.envCache.get(this.lightingPreset);
+      if (!rt) {
+        rt = buildPresetEnvironment(this.renderer, spec);
+        this.envCache.set(this.lightingPreset, rt);
       }
-      this.scene.environment = this.envRenderTarget.texture;
+      this.scene.environment = rt.texture;
     } else {
       this.scene.environment = null;
     }
-    this.surface.envMapIntensity = this.baseLightingEnabled ? cfg.envIntensity : 0;
+    this.surface.envMapIntensity = this.baseLightingEnabled ? cfg.envIntensity * spec.envIntensity * fin.envMul : 0;
     this.surface.needsUpdate = true;
-    this.shadowCatcher.visible = cfg.groundShadowCatcher && (this.hasGeometry || this.instances.children.length > 0);
     this.updateShadowRig();
   }
 
   private applyLightingRig(preset: LightingPreset) {
     const cfg = resolveRenderTierConfig(this.activeTier);
+    const spec = resolveAmbienceSpec(preset);
+    const fin = resolveMaterialFinishSpec(this.materialFinish);
+    const tint = kelvinWarmthColor(this.warmth);
     const noIblBoost = cfg.ibl ? 1 : 1.3;
+
     this.hemiLight.visible = this.baseLightingEnabled;
     this.keyLight.visible = this.baseLightingEnabled;
     this.fillLight.visible = this.baseLightingEnabled;
     this.rimLight.visible = this.baseLightingEnabled;
-    if (preset === 'daylight') {
-      this.hemiLight.color.setHex(0xdbeafe);
-      this.hemiLight.groundColor.setHex(0x7c7468);
-      this.hemiLight.intensity = 0.64 * noIblBoost;
-      this.keyLight.color.setHex(0xfff5e0);
-      this.keyLight.intensity = 1.55;
-      this.keyLightDir.set(0.75, 1.15, 0.55).normalize();
-      this.fillLight.color.setHex(0xbfdbfe);
-      this.fillLight.intensity = 0.3;
-      this.rimLight.color.setHex(0xe0f2fe);
-      this.rimLight.intensity = 0.18;
-      this.surface.roughness = 0.76;
-      this.surface.metalness = 0.04;
-      this.shadowCatcherMaterial.opacity = 0.2;
-    } else if (preset === 'warm-interior') {
-      this.hemiLight.color.setHex(0xfff3e0);
-      this.hemiLight.groundColor.setHex(0x6f5e53);
-      this.hemiLight.intensity = 0.6 * noIblBoost;
-      this.keyLight.color.setHex(0xffddb5);
-      this.keyLight.intensity = 1.3;
-      this.keyLightDir.set(0.35, 1.0, 0.48).normalize();
-      this.fillLight.color.setHex(0xfde68a);
-      this.fillLight.intensity = 0.3;
-      this.rimLight.color.setHex(0xfed7aa);
-      this.rimLight.intensity = 0.22;
-      this.surface.roughness = 0.68;
-      this.surface.metalness = 0.06;
-      this.shadowCatcherMaterial.opacity = 0.16;
-    } else if (preset === 'clay-cad') {
-      this.hemiLight.color.setHex(0xffffff);
-      this.hemiLight.groundColor.setHex(0x707784);
-      this.hemiLight.intensity = 0.56 * noIblBoost;
-      this.keyLight.color.setHex(0xffffff);
-      this.keyLight.intensity = 1.35;
-      this.keyLightDir.set(0.5, 0.85, 0.62).normalize();
-      this.fillLight.color.setHex(0xcbd5e1);
-      this.fillLight.intensity = 0.4;
-      this.rimLight.color.setHex(0xf8fafc);
-      this.rimLight.intensity = 0.32;
-      this.surface.roughness = 0.56;
-      this.surface.metalness = 0.08;
-      this.shadowCatcherMaterial.opacity = 0.18;
-    } else {
-      // 'studio'
-      this.hemiLight.color.setHex(0xfcfcff);
-      this.hemiLight.groundColor.setHex(0x8b8e99);
-      this.hemiLight.intensity = 0.62 * noIblBoost;
-      this.keyLight.color.setHex(0xfffaf2);
-      this.keyLight.intensity = 1.22;
-      this.keyLightDir.set(0.55, 0.92, 0.45).normalize();
-      this.fillLight.color.setHex(0xdbeafe);
-      this.fillLight.intensity = 0.35;
-      this.rimLight.color.setHex(0xffffff);
-      this.rimLight.intensity = 0.24;
-      this.surface.roughness = 0.72;
-      this.surface.metalness = 0.05;
-      this.shadowCatcherMaterial.opacity = 0.15;
-    }
+
+    this.hemiLight.color.setHex(spec.hemiSky).multiply(tint.sky);
+    this.hemiLight.groundColor.setHex(spec.hemiGround);
+    this.hemiLight.intensity = spec.hemiIntensity * noIblBoost;
+
+    this.keyLight.color.setHex(spec.keyColor).multiply(tint.key);
+    this.keyLight.intensity = spec.keyIntensity;
+    this.keyLightDir.set(...spec.sunDir).normalize();
+
+    this.fillLight.color.setHex(spec.fillColor).multiply(tint.fill);
+    this.fillLight.intensity = spec.fillIntensity;
+
+    this.rimLight.color.setHex(spec.rimColor).multiply(tint.key);
+    this.rimLight.intensity = spec.rimIntensity;
+
+    this.surface.roughness = Math.max(0.04, Math.min(1.0, fin.roughness * spec.roughnessMul));
+    this.surface.metalness = Math.max(0.0, Math.min(1.0, fin.metalness + spec.metalnessAdd));
+    this.surface.clearcoat = Math.max(0.0, Math.min(1.0, fin.clearcoat + (this.materialFinish === 'original' ? spec.clearcoatBoost : 0)));
+    this.surface.clearcoatRoughness = fin.clearcoatRoughness;
+    this.surface.sheen = fin.sheen;
+    this.surface.ior = fin.ior;
+    this.surface.opacity = fin.opacity;
+    this.surface.transparent = fin.opacity < 0.99;
+    this.surface.depthWrite = fin.opacity >= 0.99;
+    this.surface.envMapIntensity = this.baseLightingEnabled ? cfg.envIntensity * spec.envIntensity * fin.envMul : 0;
     this.surface.needsUpdate = true;
+
+    const bg = this.scene.background instanceof THREE.Color ? this.scene.background : new THREE.Color(0xeef0f7);
+    this.skyDome.update(spec, bg, this.warmth, this.baseLightingEnabled && !this.activePhoto, this.activeTier);
+
+    if (this.fogDensity > 0.002) {
+      const fogCol = new THREE.Color(spec.fogColor).multiply(tint.sky);
+      this.scene.fog = new THREE.FogExp2(fogCol.getHex(), this.fogDensity * 0.045);
+    } else {
+      this.scene.fog = null;
+    }
+
     this.updateShadowRig();
   }
 
   private updateShadowRig() {
     const cfg = resolveRenderTierConfig(this.activeTier);
+    const spec = resolveAmbienceSpec(this.lightingPreset);
     const box = new THREE.Box3();
     if (this.object instanceof THREE.Mesh && this.object.visible && this.hasGeometry && this.geometry.boundingBox) {
       box.union(this.geometry.boundingBox);
@@ -1697,10 +1753,9 @@ export class Viewport {
     this.keyLight.shadow.normalBias = Math.max(0.012, Math.min(0.08, r * 0.006));
 
     const catcherY = box.isEmpty() ? this.gridOptions.y : Math.min(this.gridOptions.y, box.min.y);
-    this.shadowCatcher.position.set(sphere.center.x, catcherY - 0.003, sphere.center.z);
     const span = Math.max(24, r * 6);
-    this.shadowCatcher.scale.set(span, 1, span);
-    this.shadowCatcher.visible = cfg.groundShadowCatcher && !box.isEmpty();
+    const activeShadows = cfg.groundShadowCatcher && !box.isEmpty();
+    this.groundStage.update(this.groundStyle, spec, sphere.center, catcherY, span, activeShadows);
   }
 
   private rebuildModelCadEdges() {
@@ -1919,6 +1974,14 @@ export class Viewport {
     this.wireframeMaterial.color.copy(fg);
     this.cadEdgeMaterial.color.copy(fg);
     this.cadEdgeMaterial.opacity = document.documentElement.classList.contains('dark') ? 0.34 : 0.28;
+    const bg = this.scene.background instanceof THREE.Color ? this.scene.background : new THREE.Color(0xeef0f7);
+    this.skyDome.update(
+      resolveAmbienceSpec(this.lightingPreset),
+      bg,
+      this.warmth,
+      this.baseLightingEnabled && !this.activePhoto,
+      this.activeTier,
+    );
     this.rebuildGrid();
   }
 
@@ -2133,11 +2196,12 @@ export class Viewport {
     this.controls.dispose();
     this.flyMarker.geometry.dispose();
     this.flyMarkerMaterial.dispose();
-    this.envRenderTarget?.dispose();
+    this.skyDome.dispose();
+    this.groundStage.dispose();
+    for (const rt of this.envCache.values()) rt.dispose();
+    this.envCache.clear();
     this.clearLights();
     this.keyLight.shadow.map?.dispose();
-    this.shadowCatcher.geometry.dispose();
-    this.shadowCatcherMaterial.dispose();
     if (this.cadEdgeLines) {
       this.cadEdgeLines.geometry.dispose();
       this.cadEdgeLines = null;

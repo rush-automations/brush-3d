@@ -9,7 +9,18 @@
 
 export type RenderTier = 'low' | 'medium' | 'high';
 export type RenderQualitySetting = 'auto' | RenderTier;
-export type LightingPreset = 'studio' | 'daylight' | 'warm-interior' | 'clay-cad';
+export type LightingPreset =
+  | 'studio'
+  | 'daylight'
+  | 'golden-hour'
+  | 'overcast'
+  | 'dusk'
+  | 'night'
+  | 'warm-interior'
+  | 'clay-cad';
+export type MaterialFinish = 'original' | 'matte' | 'ceramic' | 'satin-metal' | 'glass';
+export type GroundStyle = 'shadow-catcher' | 'studio-sweep' | 'tiles' | 'concrete' | 'none';
+export type ToneMappingMode = 'agx' | 'neutral' | 'aces' | 'standard';
 
 export interface GpuCapabilities {
   renderer: string;
@@ -39,6 +50,11 @@ export interface RenderStatus {
   detectedTier: RenderTier;
   activeTier: RenderTier;
   lightingPreset: LightingPreset;
+  materialFinish: MaterialFinish;
+  groundStyle: GroundStyle;
+  toneMapping: ToneMappingMode;
+  fogDensity: number;
+  warmth: number;
   brightness: number;
   baseLightingEnabled: boolean;
   cadEdges: boolean;
